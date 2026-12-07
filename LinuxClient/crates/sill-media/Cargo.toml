@@ -7,8 +7,8 @@ version.workspace = true
 
 [dependencies]
 sill-proto.workspace = true
-ffmpeg-next = "8"
-ffmpeg-sys-next = "8"
+ffmpeg-next = "9"
+ffmpeg-sys-next = "9"
 png = "0.17"
 
 [dev-dependencies]
