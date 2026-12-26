@@ -77,7 +77,8 @@ impl InputEngine {
         View { rect: self.rect(), scale: self.scale.max(0.1) }
     }
 
-    fn live(&self) -> bool {
+    /// Whether input goes to the Mac now: the window has the focus and the host takes input.
+    pub fn live(&self) -> bool {
         self.focused && self.typing.streaming
     }
 

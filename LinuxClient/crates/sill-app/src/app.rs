@@ -17,7 +17,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 pub struct Options {
@@ -344,7 +344,9 @@ impl ApplicationHandler<UiEvent> for App {
         // text field has the keyboard, is not forwarded (a release of something the Mac holds always is).
         let mut ui_used = false;
         let (mut ui_pointer, mut ui_keys) = (false, false);
-        if let Some(s) = self.s.as_mut() {
+        let live = self.input.live();
+        let tab = matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && is_tab(&event.logical_key, event.physical_key));
+        if let Some(s) = self.s.as_mut().filter(|s| !(tab && tab_is_macs(live, s.gui.ctx.wants_keyboard_input()))) {
             let r = s.egui_state.on_window_event(&s.window, &event);
             if r.repaint {
                 s.window.request_redraw();
@@ -461,6 +463,31 @@ fn input_live(l: &sill_proto::WindowList) -> bool {
         return false;
     }
     l.active != StreamSource::None || l.locked.unwrap_or(false)
+}
+
+fn is_tab(logical: &Key, physical: PhysicalKey) -> bool {
+    *logical == Key::Named(NamedKey::Tab) || physical == PhysicalKey::Code(KeyCode::Tab)
+}
+
+/// Whether a Tab press is the Mac's, and egui must not see it: egui-winit calls every Tab consumed, and egui
+/// would move its focus to a panel, which then holds every later key. While a panel has the keyboard, or no
+/// input goes to the Mac, Tab moves between the panels' controls as usual.
+fn tab_is_macs(live: bool, ui_keys: bool) -> bool {
+    live && !ui_keys
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn tab_goes_to_the_mac_unless_a_panel_has_the_keyboard() {
+        assert!(is_tab(&Key::Named(NamedKey::Tab), PhysicalKey::Code(KeyCode::Tab)));
+        assert!(!is_tab(&Key::Named(NamedKey::Enter), PhysicalKey::Code(KeyCode::Enter)));
+        assert!(tab_is_macs(true, false));
+        assert!(!tab_is_macs(true, true), "typing in a panel's field");
+        assert!(!tab_is_macs(false, false), "nothing streams: the panels' own");
+    }
 }
 
 #[cfg(test)]
