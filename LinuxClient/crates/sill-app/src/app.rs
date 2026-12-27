@@ -7,7 +7,7 @@ use crate::renderer::Renderer;
 use crate::seam::{AppCommand, UiEvent};
 use crate::ui::Gui;
 use sill_ui_state::{Model, UiIntent};
-use sill_input::{moves_pointer, Button, Delta, InputConfig, InputEngine, Phase, Typing};
+use sill_input::{moves_pointer, Button, Delta, DirectTouch, Fingers, TouchAct, InputConfig, InputEngine, Phase, Typing};
 use sill_media::Panel;
 use sill_net::Command;
 use sill_proto::{special_keys, InputEvent, StreamSource};
@@ -64,12 +64,15 @@ pub struct App {
     /// Full screen as last asked of the window system, and as last seen: its own changes are taken over.
     full_asked: bool,
     full_seen: bool,
+    /// The fingers on the picture: the Mac's own touches, or the pointer's. A stroke stays what it began as.
+    fingers: Fingers,
+    direct: DirectTouch,
 }
 
 impl App {
     pub fn new(client: Client, opts: Options) -> App {
         let hud_on = opts.hud;
-        App { client, opts, s: None, pointer: None, input: InputEngine::new(InputConfig::default()), hud_on, hud_at: None, presented: 0, model: Model::default(), area: None, video_drag: false, repaint_at: None, shown_title: String::new(), exit_error: None, dropped: vec![], stats_told: false, apps_told: false, full_asked: false, full_seen: false }
+        App { client, opts, s: None, pointer: None, input: InputEngine::new(InputConfig::default()), hud_on, hud_at: None, presented: 0, model: Model::default(), area: None, video_drag: false, repaint_at: None, shown_title: String::new(), exit_error: None, dropped: vec![], stats_told: false, apps_told: false, full_asked: false, full_seen: false, fingers: Fingers::default(), direct: DirectTouch::default() }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -111,6 +114,63 @@ impl App {
         for e in events {
             let _ = self.client.cmds.send(AppCommand::Session(Command::Input(e)));
         }
+    }
+
+    fn send_fingers(&mut self, f: Option<Vec<sill_proto::Finger>>) {
+        let Some(f) = f else { return };
+        // The Mac's pointer sprite gives way, as to any input of this device.
+        if self.pointer.take().is_some() {
+            if let Some(s) = &self.s {
+                s.window.request_redraw();
+            }
+        }
+        let _ = self.client.cmds.send(AppCommand::Session(Command::Touches(sill_proto::TouchFrame::touches(f))));
+    }
+
+    /// A finger on the touchscreen, in window pixels. `ui`: a panel has it.
+    fn touch(&mut self, t: winit::event::Touch, ui: bool) {
+        let (now, id, at) = (self.now(), t.id, (t.location.x, t.location.y));
+        let native = !self.fingers.is_empty() || (self.direct.is_empty() && self.model.native_touch);
+        let acts = match t.phase {
+            TouchPhase::Started if ui || !self.input.live() => return,
+            TouchPhase::Started if native => {
+                let place = self.input.fraction(at.0, at.1, false);
+                let f = self.fingers.landed(now, id, place);
+                return self.send_fingers(f);
+            }
+            TouchPhase::Started => {
+                if self.input.fraction(at.0, at.1, false).is_some() {
+                    self.direct.landed(now, id, at);
+                }
+                return;
+            }
+            TouchPhase::Moved if native => {
+                let f = self.input.fraction(at.0, at.1, true).and_then(|p| self.fingers.moved(now, id, p));
+                return self.send_fingers(f);
+            }
+            TouchPhase::Moved => self.direct.moved(now, id, at, self.input.scale()),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let cancelled = t.phase == TouchPhase::Cancelled;
+                let f = self.fingers.left(now, id, cancelled);
+                self.send_fingers(f);
+                self.direct.left(now, id, cancelled)
+            }
+        };
+        for a in acts {
+            let evs = match a {
+                TouchAct::Move(x, y) => self.input.cursor_moved(now, x, y),
+                TouchAct::Button(b, down) => self.input.button(now, b, down),
+                TouchAct::Scroll(phase, x, y) => self.input.wheel(now, Delta::Pixels(x, y), phase),
+            };
+            self.send_input(evs);
+        }
+    }
+
+    /// The window lost its fingers: the Mac takes them back.
+    fn cancel_touch(&mut self) {
+        let f = self.fingers.cancel();
+        self.send_fingers(f);
+        self.direct = DirectTouch::default();
     }
 
     fn set_title(&mut self) {
@@ -278,8 +338,12 @@ impl ApplicationHandler<UiEvent> for App {
             }
         };
         let caps = surface.get_capabilities(&gpu.adapter);
-        // The picture is gamma-encoded already: write it as it is, to a non-sRGB format.
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).or(caps.formats.first().copied());
+        // The picture is gamma-encoded already: write it as it is, to a non-sRGB format; on an HDR screen, to linear light
+        // that goes on past white.
+        use wgpu::TextureFormat as F;
+        let hdr = crate::hdr::shows() && caps.formats.contains(&F::Rgba16Float);
+        let plain = caps.formats.iter().copied().find(|f| matches!(f, F::Bgra8Unorm | F::Rgba8Unorm)).or(caps.formats.first().copied());
+        let format = if hdr { Some(F::Rgba16Float) } else { plain };
         let Some(format) = format else {
             self.exit_error = Some("the surface has no formats".into());
             event_loop.exit();
@@ -348,6 +412,7 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Closed(_) => {
                 self.input.release_all();
                 self.input.set_host(false, false);
+                (self.fingers, self.direct) = (Fingers::default(), DirectTouch::default());
                 self.video_drag = false;
             }
         }
@@ -361,8 +426,11 @@ impl ApplicationHandler<UiEvent> for App {
         let now = self.now();
         let evs = self.input.poll(now);
         self.send_input(evs);
+        let again = self.fingers.poll(now);
+        self.send_fingers(again);
+        let touch = self.fingers.next_deadline().map(|d| self.client.clock + Duration::from_secs_f64(d));
         let input = self.input.next_deadline().map(|d| self.client.clock + Duration::from_secs_f64(d.max(now)));
-        match input.into_iter().chain(self.repaint_at).min() {
+        match input.into_iter().chain(self.repaint_at).chain(touch).min() {
             Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -408,6 +476,9 @@ impl ApplicationHandler<UiEvent> for App {
             }
             WindowEvent::ScaleFactorChanged { .. } => self.send_panel(),
             WindowEvent::Focused(f) => {
+                if !f {
+                    self.cancel_touch();
+                }
                 let ups = self.input.set_focused(f);
                 self.send_input(ups);
                 let _ = self.client.cmds.send(AppCommand::Active(f));
@@ -465,6 +536,7 @@ impl ApplicationHandler<UiEvent> for App {
                 let evs = self.input.cursor_moved(now, position.x, position.y);
                 self.send_input(evs);
             }
+            WindowEvent::Touch(t) => self.touch(t, ui_pointer || ui_used),
             WindowEvent::CursorLeft { .. } => self.input.cursor_left(),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;

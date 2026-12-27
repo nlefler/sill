@@ -31,7 +31,11 @@ egui-wgpu = { version = "0.32", default-features = false }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 gilrs = "0.11"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+if-addrs = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
 ring.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 

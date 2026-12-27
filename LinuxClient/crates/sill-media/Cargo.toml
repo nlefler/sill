@@ -10,5 +10,6 @@ sill-proto.workspace = true
 ffmpeg-next = "9"
 ffmpeg-sys-next = "9"
 png = "0.17"
+libloading = "0.8"
 
 [dev-dependencies]

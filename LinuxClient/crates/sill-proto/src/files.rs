@@ -48,6 +48,40 @@ pub struct OfferedFile {
     pub size: u64,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// A Sill Folder offer's: what the bytes must be (base64url SHA-256), and what the receiver's own file of this name
+    /// must be now to be replaced ("": there is none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// One item of a folder's listing: its path in the folder, "/" between its parts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncEntry {
+    pub name: String,
+    pub size: u64,
+    /// base64url, unpadded; "" for a folder.
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<bool>,
+    /// A folder that holds something Sill leaves out: it is never removed whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<bool>,
+}
+
+/// One step of a `syncPlan`: "rename", "remove", "send", "make", "prune"; another is skipped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStep {
+    pub op: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// What the item must be now: a file's SHA-256, a folder's digest.
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<bool>,
 }
 
 /// Where a device let go of what it dragged, as fractions of the picture.
@@ -94,9 +128,30 @@ pub struct FileTransfer {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// An offer of Sill Folder files, which this client does not take.
+    /// An offer of Sill Folder files: taken without asking, each only as its `base` allows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<bool>,
+    /// `syncList`: the token of this device's folder, a new one for a folder made anew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<SyncEntry>>,
+    /// `syncPlan`: this device's steps, in order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<SyncStep>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<i64>,
+    /// `syncList`: items there but not listed this round (too big, unreadable now).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<i64>,
+    /// `syncPlan`: what the Mac did on its own side.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did: Option<Vec<SyncStep>>,
+    /// `syncList`: how deep the listing goes; none is the top level alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<i64>,
 }
 
 impl FileTransfer {
@@ -125,6 +180,20 @@ impl FileTransfer {
     }
     pub fn cancel(transfer: u32, reason: &str) -> FileTransfer {
         FileTransfer { reason: Some(reason.into()), ..Self::op("cancel", transfer) }
+    }
+    pub fn sync_list(folder: String, entries: Vec<SyncEntry>, skipped: i64, held: Vec<String>, depth: i64) -> FileTransfer {
+        FileTransfer {
+            op: "syncList".into(),
+            folder: Some(folder),
+            entries: Some(entries),
+            skipped: Some(skipped),
+            held: (!held.is_empty()).then_some(held),
+            depth: (depth > 1).then_some(depth),
+            ..Default::default()
+        }
+    }
+    pub fn sync_offer(transfer: u32, files: Vec<OfferedFile>) -> FileTransfer {
+        FileTransfer { sync: Some(true), ..Self::offer(transfer, files, None) }
     }
     /// Ask for the Mac's Open panel.
     pub fn pick(transfer: u32) -> FileTransfer {

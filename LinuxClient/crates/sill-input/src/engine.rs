@@ -80,6 +80,15 @@ impl InputEngine {
         View { rect: self.rect(), scale: self.scale.max(0.1) }
     }
 
+    /// A window pixel on the picture, as fractions of it: `None` beside it, or held to its edge when `clamped`.
+    pub fn fraction(&self, x: f64, y: f64, clamped: bool) -> Option<(f64, f64)> {
+        self.rect().fraction(x, y, clamped)
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
     /// Whether input goes to the Mac now: the window has the focus and the host takes input.
     pub fn live(&self) -> bool {
         self.focused && self.typing.streaming

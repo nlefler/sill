@@ -23,6 +23,9 @@ pub struct StreamSettings {
     pub virtual_desktop_apps: Option<bool>,
     #[serde(rename = "fillPicture", default, skip_serializing_if = "Option::is_none")]
     pub fill_picture: Option<bool>,
+    /// "off", "pq".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +102,29 @@ pub struct HostSettingsState {
     /// How the picture reaches this device: "cable", "ethernet", "wifi", "direct".
     #[serde(rename = "cameInOn", default, skip_serializing_if = "Option::is_none")]
     pub came_in_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<crate::MicrophoneState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<crate::CameraState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<HdrState>,
+}
+
+/// `HostSettingsState.hdr`: whether the picture is HDR now, and why not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HdrState {
+    /// "pq" while HDR streams; none while it is an SDR picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<String>,
+    /// HDR is chosen, and this connected device cannot show it, so every device gets SDR: its name, "" for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub without: Option<String>,
+    /// About how many frames a second the encoder does in HDR, when that is under the stream's rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keeps_up_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
 }
 
 /// Kind 17, device → host: only the fields one control changed, absolute values, a token that
@@ -127,6 +153,9 @@ pub struct HostSettingsChange {
     pub virtual_desktop_apps: Option<bool>,
     #[serde(rename = "fillPicture", default, skip_serializing_if = "Option::is_none")]
     pub fill_picture: Option<bool>,
+    /// "off", "pq".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<String>,
 }
 
 /// The quality presets, bits per second per 60 fps (`QualityPreset`).

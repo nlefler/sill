@@ -19,6 +19,7 @@ sill - stream a Mac's windows
 options:
   --decoder auto|sw|vaapi   (or SILL_DECODER)
   (SILL_ZEROCOPY=0 turns off the VAAPI -> Vulkan dmabuf path and uses the CPU upload)
+  (SILL_HDR=0 or 1 says whether the screen shows HDR, in place of the compositor)
   --hud                     show the debug overlay (toggle with F3; or SILL_HUD=1)
   --exit-after N            quit after N pictures were shown
   --dump FILE.png           with --exit-after: save the last picture as drawn
@@ -107,6 +108,9 @@ fn main() {
         }
         return;
     }
+    if sill_app::hdr::look() {
+        eprintln!("this screen shows HDR");
+    }
     let event_loop = match EventLoop::<UiEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
@@ -149,7 +153,7 @@ fn main() {
             }
         }
     };
-    let c = client::start_with(rt.handle(), session, link, args.pref, ui, false);
+    let c = client::start_with(rt.handle(), session, link, args.pref, ui, false, sill_app::sharing::Devices::system());
     sill_app::pads::spawn(c.cmds.clone());
     let mut app = App::new(c, Options { hud: args.hud, exit_after: args.exit_after, dump: args.dump, title: label });
     let ran = event_loop.run_app(&mut app).map_err(|e| e.to_string());

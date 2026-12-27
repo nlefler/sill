@@ -162,6 +162,18 @@ pub struct WindowList {
     /// Kind 55: 1. 0: its switch is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gamepads: Option<i64>,
+    /// Kind 48: 1. 0: its switch is off, or Sill Microphone is not set up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<i64>,
+    /// Kind 46, as `microphone`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<i64>,
+    /// The Sill Folder: 1, its top level; 2, folders in it too. 0: off there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<i64>,
+    /// Kind 57. 0: not now; 1: for a device that asks; 2: fingers may come.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_touch: Option<i64>,
 }
 
 impl WindowList {

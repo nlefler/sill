@@ -16,6 +16,7 @@ fn opts(_host: &MockHost, id: &Identity, pin: PinMode) -> ConnectOptions {
         name: Some("nook".into()),
         proven: true,
         desktop_start: false,
+        hdr: false,
         app_version: "0.1.0".into(),
         build: "1".into(),
         config: SessionConfig { min_silence: Duration::from_millis(700), ..Default::default() },

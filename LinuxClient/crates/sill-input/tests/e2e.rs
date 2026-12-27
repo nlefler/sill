@@ -27,6 +27,7 @@ async fn recorded(host_repeats: bool, script: impl FnOnce(&mut InputEngine) -> V
         name: Some("nook".into()),
         proven: true,
         desktop_start: false,
+        hdr: false,
         app_version: "0".into(),
         build: "1".into(),
         config: SessionConfig::default(),

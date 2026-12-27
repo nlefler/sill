@@ -5,6 +5,7 @@
 
 pub mod auto_desktop;
 pub mod clipboard;
+pub mod conntest;
 pub mod controller;
 pub mod desktop;
 pub mod files;
@@ -15,6 +16,8 @@ pub mod menus;
 pub mod model;
 pub mod pads;
 pub mod prefs;
+pub mod sharing;
+pub mod sync;
 pub mod switcher;
 
 pub use auto_desktop::{AutoDesktop, Watched};
@@ -27,4 +30,5 @@ pub use locked::{LockedMac, Shade, Why};
 pub use model::*;
 pub use pads::{PadSend, Pads};
 pub use prefs::{AppOrder, PrefPick, Prefs};
+pub use sharing::{ShareRow, Trouble};
 pub use switcher::{Switcher, ThumbCache};

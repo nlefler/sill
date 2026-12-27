@@ -41,7 +41,7 @@ fn trimmed(s: &str) -> &str {
     s.trim_start().trim_end_matches(|c: char| c.is_whitespace() || c == '.')
 }
 
-fn split(name: &str) -> (&str, Option<&str>) {
+pub fn split(name: &str) -> (&str, Option<&str>) {
     match name.rfind('.') {
         Some(d) if d > 0 && d < name.len() - 1 && name.len() - d - 1 <= MAX_EXT => (&name[..d], Some(&name[d + 1..])),
         _ => (name, None),
@@ -490,6 +490,8 @@ pub struct FilesView {
     pub moving: Option<(String, f32)>,
     /// The Mac offers files, waiting for the person.
     pub offered: Option<String>,
+    /// The Sill Folder.
+    pub sync: crate::sync::SyncView,
 }
 
 #[cfg(test)]
@@ -516,7 +518,7 @@ mod tests {
     }
 
     fn file(id: u32, size: u64) -> OfferedFile {
-        OfferedFile { id, name: format!("f{id}"), size, kind: None }
+        OfferedFile { id, name: format!("f{id}"), size, ..Default::default() }
     }
 
     fn offered(files: Vec<OfferedFile>) -> Offer {

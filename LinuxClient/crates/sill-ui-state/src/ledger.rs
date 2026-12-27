@@ -6,7 +6,7 @@
 //! broadcasts never clear a pick, an answer clears exactly the picks carrying its token (4); a cleared
 //! pick that differs from the answer's settings was refused (5); an unanswered pick goes back after the
 //! timeout (6); reset on tear-down (7); a field the Mac did not report is never sent (9); Direct
-//! Wireless and the Virtual Desktop are never sent on a session the Mac says is not paired (10).
+//! Wireless, the Virtual Desktop and HDR are never sent on a session the Mac says is not paired (10).
 
 use sill_proto::{HostSettingsChange, HostSettingsState, StreamSettings};
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ pub enum Field {
     SendAudio,
     VirtualDesktop,
     FillPicture,
+    Hdr,
 }
 
 static TOKEN: AtomicI64 = AtomicI64::new(0);
@@ -48,6 +49,7 @@ pub fn fields(c: &HostSettingsChange) -> Vec<Field> {
     if c.send_audio.is_some() { f.push(Field::SendAudio) }
     if c.virtual_desktop.is_some() { f.push(Field::VirtualDesktop) }
     if c.fill_picture.is_some() { f.push(Field::FillPicture) }
+    if c.hdr.is_some() { f.push(Field::Hdr) }
     f
 }
 
@@ -63,6 +65,7 @@ pub fn only(c: &HostSettingsChange, field: Field) -> HostSettingsChange {
         Field::SendAudio => o.send_audio = c.send_audio,
         Field::VirtualDesktop => o.virtual_desktop = c.virtual_desktop,
         Field::FillPicture => o.fill_picture = c.fill_picture,
+        Field::Hdr => o.hdr = c.hdr.clone(),
     }
     o
 }
@@ -83,6 +86,7 @@ pub fn applied(c: &HostSettingsChange, s: &StreamSettings) -> StreamSettings {
     if let Some(v) = c.send_audio { r.send_audio = Some(v) }
     if let Some(v) = c.virtual_desktop { r.virtual_desktop = Some(v) }
     if let Some(v) = c.fill_picture { r.fill_picture = Some(v) }
+    if let Some(v) = &c.hdr { r.hdr = Some(v.clone()) }
     r
 }
 
@@ -96,6 +100,9 @@ fn adding(base: &mut HostSettingsChange, o: &HostSettingsChange) {
     base.send_audio = o.send_audio.or(base.send_audio);
     base.virtual_desktop = o.virtual_desktop.or(base.virtual_desktop);
     base.fill_picture = o.fill_picture.or(base.fill_picture);
+    if o.hdr.is_some() {
+        base.hdr = o.hdr.clone();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +156,8 @@ impl Ledger {
             if field == Field::SendAudio && shown.send_audio.is_none() { continue }
             if field == Field::VirtualDesktop && shown.virtual_desktop.is_none() { continue }
             if field == Field::FillPicture && shown.fill_picture.is_none() { continue }
-            if matches!(field, Field::DirectWireless | Field::VirtualDesktop) && !takes_dw { continue }
+            if field == Field::Hdr && shown.hdr.is_none() { continue }
+            if matches!(field, Field::DirectWireless | Field::VirtualDesktop | Field::Hdr) && !takes_dw { continue }
             let single = only(change, field);
             if applied(&single, &shown) == shown { continue }
             self.pending.insert(field, Entry { change: single.clone(), token, sent_at: now });

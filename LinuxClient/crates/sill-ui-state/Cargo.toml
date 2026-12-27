@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+unicode-normalization = "0.1"
 sill-proto.workspace = true
 sill-net.workspace = true
 serde.workspace = true

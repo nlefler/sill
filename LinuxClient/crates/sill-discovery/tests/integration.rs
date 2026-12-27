@@ -16,6 +16,7 @@ fn opts() -> ConnectOptions {
         name: Some("nook".into()),
         proven: true,
         desktop_start: false,
+        hdr: false,
         app_version: "0.1.0".into(),
         build: "1".into(),
         config: SessionConfig::default(),

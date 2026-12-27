@@ -367,9 +367,9 @@ fn file_messages() {
     named.extend_from_slice(&b[6..]);
     assert_eq!(FileChunk::decode(&named), Some(c));
     assert_eq!(FileChunk::decode(&b[..21]), None);
-    let o = FileTransfer::offer(9, vec![OfferedFile { id: 1, name: "a.txt".into(), size: 3, kind: None }], Some(DropPoint { x: 0.5, y: 0.5 }));
+    let o = FileTransfer::offer(9, vec![OfferedFile { id: 1, name: "a.txt".into(), size: 3, ..Default::default() }], Some(DropPoint { x: 0.5, y: 0.5 }));
     assert_eq!(v(&o.payload().unwrap()), json!({"op": "offer", "transfer": 9, "files": [{"id": 1, "name": "a.txt", "size": 3}], "drop": {"x": 0.5, "y": 0.5}}));
-    assert_eq!(FileTransfer::read(br#"{"op":"somethingNew","steps":[1]}"#).unwrap().op, "somethingNew");
+    assert_eq!(FileTransfer::read(br#"{"op":"somethingNew","laterSteps":[1]}"#).unwrap().op, "somethingNew");
 }
 
 #[test]

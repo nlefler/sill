@@ -5,8 +5,7 @@ pub const PROTOCOL: i64 = 1;
 
 /// Kind 23: the first message of every session connection, never on a pairing connection. Every
 /// field optional. A generation is said only for
-/// what this client does: `audio`, `camera`, `sync`, `textFocus` and `hdr` have no field here, so no host sends
-/// their kinds or a 10-bit picture.
+/// what this client does: `textFocus` has no field here, so no host sends it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     #[serde(rename = "appVersion", default, skip_serializing_if = "Option::is_none")]
@@ -41,4 +40,19 @@ pub struct Hello {
     /// Kind 62: 1.
     #[serde(rename = "connectionTest", skip_serializing_if = "Option::is_none")]
     pub connection_test: Option<i64>,
+    /// Kind 43: the codecs this client plays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Vec<String>>,
+    /// Kind 43 stops for a silence: 1.
+    #[serde(rename = "soundRests", skip_serializing_if = "Option::is_none")]
+    pub sound_rests: Option<i64>,
+    /// Kind 46: 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<i64>,
+    /// The Sill Folder: 2, with folders in it. Only to a proven Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<i64>,
+    /// This computer shows HDR now: 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<i64>,
 }

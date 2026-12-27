@@ -95,6 +95,9 @@ pub const fn fourcc(s: &[u8; 4]) -> u32 {
 pub const DRM_FORMAT_NV12: u32 = fourcc(b"NV12");
 pub const DRM_FORMAT_R8: u32 = fourcc(b"R8  ");
 pub const DRM_FORMAT_GR88: u32 = fourcc(b"GR88");
+pub const DRM_FORMAT_P010: u32 = fourcc(b"P010");
+pub const DRM_FORMAT_R16: u32 = fourcc(b"R16 ");
+pub const DRM_FORMAT_GR1616: u32 = fourcc(b"GR32");
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
@@ -134,6 +137,8 @@ pub struct ImportPlan {
     pub coded: (u32, u32),
     /// Luma, then chroma: offset and row pitch in bytes.
     pub planes: [(u64, u64); 2],
+    /// P010: 16 bits a sample.
+    pub deep: bool,
 }
 
 /// The picture as an image Vulkan can import, or why not (the reason goes in the log; the decoder
@@ -149,14 +154,14 @@ pub fn plan_import(desc: &PrimeDesc, coded: (u32, u32)) -> Result<ImportPlan, St
     if obj.modifier == DRM_FORMAT_MOD_INVALID {
         return Err("the dmabuf has no format modifier".into());
     }
-    let planes: Vec<PrimePlane> = match desc.layers.as_slice() {
-        [l] if l.format == DRM_FORMAT_NV12 && l.planes.len() == 2 => l.planes.clone(),
-        [a, b] if a.format == DRM_FORMAT_R8 && b.format == DRM_FORMAT_GR88 && a.planes.len() == 1 && b.planes.len() == 1 => {
-            vec![a.planes[0], b.planes[0]]
+    let (deep, planes): (bool, Vec<PrimePlane>) = match desc.layers.as_slice() {
+        [l] if [DRM_FORMAT_NV12, DRM_FORMAT_P010].contains(&l.format) && l.planes.len() == 2 => (l.format == DRM_FORMAT_P010, l.planes.clone()),
+        [a, b] if [(DRM_FORMAT_R8, DRM_FORMAT_GR88), (DRM_FORMAT_R16, DRM_FORMAT_GR1616)].contains(&(a.format, b.format)) && a.planes.len() == 1 && b.planes.len() == 1 => {
+            (a.format == DRM_FORMAT_R16, vec![a.planes[0], b.planes[0]])
         }
         other => {
             let f: Vec<String> = other.iter().map(|l| format!("{:#x}x{}", l.format, l.planes.len())).collect();
-            return Err(format!("layers [{}] are not NV12 (8-bit 4:2:0 only)", f.join(", ")));
+            return Err(format!("layers [{}] are not NV12 or P010", f.join(", ")));
         }
     };
     for p in &planes {
@@ -173,13 +178,14 @@ pub fn plan_import(desc: &PrimeDesc, coded: (u32, u32)) -> Result<ImportPlan, St
         size: obj.size,
         coded,
         planes: [(planes[0].offset, planes[0].pitch), (planes[1].offset, planes[1].pitch)],
+        deep,
     })
 }
 
-/// Whether the Vulkan device lists the plan's modifier for NV12 sampling with the same number of memory
-/// planes (`(modifier, plane count)` of every modifier it lists for sampled images).
-pub fn modifier_supported(device_list: &[(u64, u32)], plan: &ImportPlan) -> bool {
-    device_list.iter().any(|&(m, planes)| m == plan.modifier && planes == 2)
+/// Whether the Vulkan device lists `modifier` for sampling with `planes` memory planes: two of an NV12 image, one of an
+/// image over a single plane (`(modifier, plane count)` of every modifier it lists).
+pub fn modifier_supported(device_list: &[(u64, u32)], modifier: u64, planes: u32) -> bool {
+    device_list.contains(&(modifier, planes))
 }
 
 /// The `crop` the shader multiplies texture coordinates by: the shown part of the coded picture.
@@ -245,7 +251,7 @@ mod tests {
         d.objects.push(obj(9));
         assert!(plan_import(&d, (64, 64)).unwrap_err().contains("objects"));
         let mut d = composed();
-        d.layers[0].format = fourcc(b"P010");
+        d.layers[0].format = fourcc(b"P016");
         assert!(plan_import(&d, (64, 64)).unwrap_err().contains("not NV12"));
         let mut d = composed();
         d.layers[0].planes[1].object = 1;
@@ -264,11 +270,21 @@ mod tests {
 
     #[test]
     fn modifier_negotiation() {
-        let plan = plan_import(&composed(), (64, 64)).unwrap();
-        assert!(modifier_supported(&[(1, 2), (9, 2)], &plan));
-        assert!(!modifier_supported(&[(1, 2), (9, 3)], &plan), "aux planes change the plane count");
-        assert!(!modifier_supported(&[], &plan));
-        assert!(!modifier_supported(&[(8, 2)], &plan));
+        assert!(modifier_supported(&[(1, 2), (9, 2)], 9, 2));
+        assert!(!modifier_supported(&[(1, 2), (9, 3)], 9, 2), "aux planes change the plane count");
+        assert!(!modifier_supported(&[], 9, 2) && !modifier_supported(&[(8, 2)], 9, 2));
+    }
+
+    #[test]
+    fn ten_bits_make_a_deep_plan() {
+        let mut d = composed();
+        d.layers[0].format = DRM_FORMAT_P010;
+        assert!(plan_import(&d, (64, 64)).unwrap().deep && !plan_import(&composed(), (64, 64)).unwrap().deep);
+        let mut d = separate();
+        (d.layers[0].format, d.layers[1].format) = (DRM_FORMAT_R16, DRM_FORMAT_GR1616);
+        assert!(plan_import(&d, (64, 64)).unwrap().deep);
+        d.layers[1].format = DRM_FORMAT_GR88;
+        assert!(plan_import(&d, (64, 64)).is_err());
     }
 
     #[test]

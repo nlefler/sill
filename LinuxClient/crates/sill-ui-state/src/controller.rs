@@ -15,9 +15,10 @@ use crate::locked::{LockedMac, Shade};
 use crate::model::*;
 use crate::pads::{PadSend, Pads};
 use crate::prefs::{AppOrder, PrefPick, Prefs};
+use crate::sharing::{self, Trouble};
 use crate::switcher::Switcher;
 use sill_net::Command;
-use sill_proto::{QUALITY_PRESETS, AppDates, AppDatesAsk, AppInfo, BringToDesktop, DeviceTakes, InputEvent, MacStats, PadStatus, HostSettingsChange, HostSettingsState, StreamSource, WindowCommand, WindowList};
+use sill_proto::{QUALITY_PRESETS, AppDates, AppDatesAsk, AppInfo, BringToDesktop, CameraDemand, DeviceTakes, InputEvent, MacStats, PadStatus, HostSettingsChange, HostSettingsState, StreamSource, TouchFrame, WindowCommand, WindowList};
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // a few at a time, never stored
@@ -60,8 +61,13 @@ pub struct Controller {
     /// This window has the keyboard.
     active: bool,
     hidden: bool,
-    /// What the Mac was last told of [`hidden`](Self::hidden).
-    told_hidden: bool,
+    /// What the Mac was last told: the window hidden, the sound muted.
+    told_takes: (bool, bool),
+    told_touch: bool,
+    microphone: sharing::Microphone,
+    camera: sharing::Camera,
+    /// HDR's notice was up on this connection.
+    hdr_said: bool,
     apps_open: bool,
     stats_open: bool,
     /// The Mac was asked for its stats on this connection.
@@ -91,7 +97,11 @@ impl Default for Controller {
             proven: true,
             active: true,
             hidden: false,
-            told_hidden: false,
+            told_takes: (false, false),
+            told_touch: false,
+            microphone: Default::default(),
+            camera: Default::default(),
+            hdr_said: false,
             apps_open: false,
             stats_open: false,
             stats_asked: false,
@@ -121,6 +131,9 @@ impl Controller {
         clip.set_images(0.0, old.prefs.clipboard_images);
         let mut pads = old.pads;
         pads.session_started();
+        let (mut microphone, mut camera) = (old.microphone, old.camera);
+        microphone.session();
+        camera.session();
         *self = Controller {
             clip,
             pads,
@@ -130,6 +143,8 @@ impl Controller {
             hidden: old.hidden,
             apps_open: old.apps_open,
             stats_open: old.stats_open,
+            microphone,
+            camera,
             ..Controller::default()
         };
     }
@@ -159,10 +174,19 @@ impl Controller {
     /// What the Mac is owed besides picks: whether to send the picture, its stats, the apps' dates.
     fn owed(&mut self) -> Vec<Effect> {
         let mut out = vec![];
-        if self.hidden != self.told_hidden && self.host_takes(|l| l.device_takes) {
-            self.told_hidden = self.hidden;
-            out.push(Effect::Send(Command::Takes(DeviceTakes::picture(!self.hidden))));
+        let takes = (self.hidden, self.prefs.mute_sound);
+        if takes != self.told_takes && self.host_takes(|l| l.device_takes) {
+            self.told_takes = takes;
+            let sound = takes.1.then_some(false);
+            out.push(Effect::Send(Command::Takes(DeviceTakes { sound, ..DeviceTakes::picture(!takes.0) })));
         }
+        // The Mac makes its touchscreen for a device that asks, and only a Mac that has one is asked.
+        let touch = self.prefs.native_touch && self.active && !self.hidden;
+        if touch != self.told_touch && self.host().is_some_and(|l| l.native_touch.is_some()) {
+            self.told_touch = touch;
+            out.push(Effect::Send(Command::Touches(TouchFrame::on(touch))));
+        }
+        out.extend(self.share());
         if self.stats_open != self.stats_asked && self.host_takes(|l| l.stats) {
             self.stats_asked = self.stats_open;
             if !self.stats_open {
@@ -171,6 +195,55 @@ impl Controller {
             out.push(Effect::Send(Command::MacStats(self.stats_open)));
         }
         out
+    }
+
+    fn sharing_host(&self) -> sharing::Host {
+        let (l, s) = (self.host(), self.ledger.host());
+        sharing::Host {
+            mac: self.mac().to_string(),
+            listed: l.is_some(),
+            locked: self.switcher.locked.is_some(),
+            proven: self.proven,
+            microphone: l.and_then(|l| l.microphone),
+            camera: l.and_then(|l| l.camera),
+            microphone_state: s.and_then(|s| s.microphone.clone()),
+            camera_state: s.and_then(|s| s.camera.clone()),
+        }
+    }
+
+    /// What the microphone and the camera owe the Mac.
+    fn share(&mut self) -> Vec<Effect> {
+        let h = self.sharing_host();
+        let m = self.microphone.step(&h).map(|m| Effect::Send(Command::Microphone(m, 0.0)));
+        let c = self.camera.step(&h).map(|c| Effect::Send(Command::Camera(c, 0.0, false)));
+        m.into_iter().chain(c).collect()
+    }
+
+    /// Whether the microphone is recorded for the Mac now, and what the camera is captured for.
+    pub fn microphone_records(&self) -> bool {
+        self.microphone.records(&self.sharing_host())
+    }
+    pub fn camera_captures(&self) -> Option<CameraDemand> {
+        self.camera.captures(&self.sharing_host())
+    }
+
+    pub fn on_camera_demand(&mut self, d: CameraDemand) {
+        self.camera.demand = Some(d);
+    }
+
+    /// What the threads that read the two say of them.
+    pub fn sharing_trouble(&mut self, microphone: Trouble, camera: Trouble) -> Vec<Effect> {
+        if (self.microphone.trouble, self.camera.trouble) == (microphone, camera) {
+            return vec![];
+        }
+        (self.microphone.trouble, self.camera.trouble) = (microphone, camera);
+        self.share()
+    }
+
+    /// Another Mac, or none: neither is ever shared with one the person did not turn it on for.
+    pub fn sharing_off(&mut self) {
+        self.microphone.set(false);
+        self.camera.set(false);
     }
 
     fn ask_dates(&self) -> Vec<Effect> {
@@ -206,7 +279,9 @@ impl Controller {
     /// This window has the keyboard, or lost it: controllers play only while it does.
     pub fn set_active(&mut self, now: f64, active: bool) -> Vec<Effect> {
         self.active = active;
-        self.poll_pads(now)
+        let mut out = self.owed();
+        out.extend(self.poll_pads(now));
+        out
     }
 
     /// What the controllers owe the Mac: call after each reading, so nothing waits for a tick.
@@ -272,14 +347,23 @@ impl Controller {
             let m = format!("{} kept its setting.", self.mac());
             self.say(now, m);
         }
+        // HDR falling behind is said once a connection.
+        if let (Some(about), false) = (s.hdr.as_ref().and_then(|h| h.keeps_up_at), self.hdr_said) {
+            self.hdr_said = true;
+            let fps = s.stream.as_ref().map_or(s.settings.max_fps, |s| s.fps);
+            let m = format!("HDR can\u{2019}t keep up at {fps} fps. {} can encode about {about} a second in HDR at this size.", self.mac());
+            self.say(now, m);
+        }
+        let mut out = self.share();
         // Bring Windows to the Desktop starts as the Mac's own switch for its Virtual Desktop had it, once.
         match s.settings.virtual_desktop_apps {
             Some(on) if !self.prefs.bring_seeded => {
                 self.prefs.apply(&PrefPick::BringToDesktop(on));
-                vec![Effect::SavePrefs]
+                out.push(Effect::SavePrefs);
             }
-            _ => vec![],
+            _ => {}
         }
+        out
     }
 
     /// The Mac's kind 32.
@@ -404,10 +488,19 @@ impl Controller {
                 out.extend(clip.map(|c| Effect::Send(Command::Clipboard(c))));
                 match p {
                     PrefPick::GameControllers(_) => out.extend(self.poll_pads(now)),
+                    PrefPick::MuteSound(_) | PrefPick::NativeTouch(_) => out.extend(self.owed()),
                     PrefPick::AppOrder(_) => out.extend(self.ask_dates()),
                     _ => {}
                 }
                 out
+            }
+            UiIntent::ShareMicrophone(on) => {
+                self.microphone.set(on);
+                self.share()
+            }
+            UiIntent::ShareCamera(on) => {
+                self.camera.set(on);
+                self.share()
             }
             UiIntent::AppsOpen(open) => {
                 self.apps_open = open;
@@ -493,6 +586,8 @@ impl Controller {
                 c.virtual_desktop = Some(v)
             }
             SettingPick::FillPicture(v) => c.fill_picture = Some(v),
+            SettingPick::SendAudio(v) => c.send_audio = Some(v),
+            SettingPick::Hdr(v) => c.hdr = Some(if v { "pq" } else { "off" }.into()),
             _ => return vec![],
         }
         let token = ledger::next_token();
@@ -544,6 +639,9 @@ impl Controller {
             virtual_desktop: h.virtual_desktop_state.clone().filter(|_| h.settings.virtual_desktop.is_some()),
             unpaired: h.session_paired == Some(false),
             link: h.came_in_on.clone(),
+            audio_note: h.audio_note.as_ref().map(|n| sill_net::safetext::label(n, 300)),
+            hdr_without: h.hdr.as_ref().and_then(|x| x.without.clone()).map(|d| sill_net::safetext::label(&d, 60)),
+            hdr_offered: h.settings.hdr.is_some() && h.hdr.as_ref().and_then(|x| x.choices.as_ref()).is_none_or(|c| c.iter().any(|c| c == "pq")),
         });
         Model {
             conn: ConnState::Connected,
@@ -571,11 +669,21 @@ impl Controller {
                 app_dates: self.host_takes(|l| l.app_dates),
                 stats: self.host_takes(|l| l.stats),
                 special_keys: self.host_takes(|l| l.special_keys),
+                native_touch: list.is_some_and(|l| l.native_touch.is_some()),
+                sync: list.is_some_and(|l| l.sync.is_some()),
+                connection_test: self.host_takes(|l| l.connection_test),
             },
             mac_stats: self.mac_stats.clone(),
             files: Default::default(),
             pads_note: self.pads.footnote(self.prefs.game_controllers, self.mac(), list.and_then(|l| l.gamepads)),
             recording: None,
+            sound_trouble: None,
+            microphone: self.microphone.row(&self.sharing_host()),
+            camera: self.camera.row(&self.sharing_host()),
+            native_touch: self.prefs.native_touch && list.is_some_and(|l| l.native_touch == Some(2)),
+            sync: Default::default(),
+            test: Default::default(),
+            away: false,
             proven: self.proven,
         }
     }

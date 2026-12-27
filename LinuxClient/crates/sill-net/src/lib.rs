@@ -11,6 +11,7 @@ pub mod macinfo;
 pub mod pairing;
 pub mod pin;
 pub mod policy;
+pub mod probe;
 pub mod safetext;
 pub mod saved;
 pub mod session;
@@ -18,6 +19,7 @@ pub mod tls;
 
 pub use identity::{Fingerprint, Identity};
 pub use macinfo::MacInfoCheck;
+pub use probe::TestProbe;
 pub use pairing::{PairError, PairLink, PairOptions};
 pub use saved::{SavedMac, SavedMacs, Standing};
 pub use session::{connect, CloseReason, Command, ConnectOptions, Event, Session, SessionConfig, SessionHandle, StatsExtra};

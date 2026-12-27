@@ -32,6 +32,8 @@ pub struct Local {
     pub pair_code: String,
     pub stats_open: bool,
     pub files_open: bool,
+    pub test_open: bool,
+    pub test_figures: bool,
     /// F11: the whole screen, and only the picture on it.
     pub fullscreen: bool,
 }
@@ -53,6 +55,8 @@ impl Default for Local {
             pair_code: String::new(),
             stats_open: false,
             files_open: false,
+            test_open: false,
+            test_figures: false,
             fullscreen: false,
         }
     }
@@ -257,6 +261,7 @@ impl Gui {
             }
         }
         files(ctx, m, l, connected, intents);
+        connection_test(ctx, m, l, connected, intents);
         if connected && l.stats_open {
             stats(ctx, m, l);
         }
@@ -502,6 +507,10 @@ fn settings(ctx: &egui::Context, m: &Model, l: &mut Local, intents: &mut Vec<UiI
         ui.separator();
         ui.label(RichText::new("This computer").heading());
         this_computer(ui, m, &mac, intents);
+        if ui.button("Connection Test\u{2026}").clicked() {
+            l.test_open = true;
+        }
+        note(ui, &format!("How well this computer and {mac} connect"));
         if m.gestures {
             ui.label(RichText::new("Trackpad gestures").strong());
             ui.horizontal_wrapped(|ui| {
@@ -600,6 +609,38 @@ fn mac_settings(ui: &mut egui::Ui, m: &Model, mac: &str, intents: &mut Vec<UiInt
                 intents.push(UiIntent::Setting(SettingPick::VirtualDesktop(want)));
             }
             note(ui, &virtual_desktop_words(v, on, s.unpaired, mac));
+        }
+        if let Some(on) = &s.shown.hdr {
+            let on = on != "off";
+            ui.label(RichText::new("Color").strong());
+            ui.add_enabled_ui(!s.unpaired && (s.hdr_offered || on), |ui| {
+                ui.horizontal(|ui| {
+                    for (name, v) in [("SDR", false), ("HDR", true)] {
+                        if ui.selectable_label(on == v, name).clicked() && on != v {
+                            intents.push(UiIntent::Setting(SettingPick::Hdr(v)));
+                        }
+                    }
+                    if pending(sill_ui_state::Field::Hdr) {
+                        ui.spinner();
+                    }
+                });
+            });
+            note(ui, &format!("HDR shows brighter highlights in HDR videos, photos and games. It works on the Virtual Desktop and on any screen of {mac} that\u{2019}s HDR, with its windows. SDR is the standard picture."));
+            if let (true, Some(d)) = (on, &s.hdr_without) {
+                let d = if d.is_empty() { "A connected device" } else { d };
+                note(ui, &format!("{d} can\u{2019}t show HDR, so every device gets SDR while it\u{2019}s connected."));
+            }
+        }
+        let mut sound = s.shown.send_audio == Some(true);
+        if ui.add_enabled(s.shown.send_audio.is_some(), egui::Checkbox::new(&mut sound, "Send Audio")).changed() {
+            intents.push(UiIntent::Setting(SettingPick::SendAudio(sound)));
+        }
+        note(ui, &audio_words(s.shown.send_audio, m.prefs.mute_sound, mac));
+        if let (Some(true), Some(t)) = (s.shown.send_audio, &s.audio_note) {
+            note(ui, t);
+        }
+        if let (Some(true), Some(t)) = (s.shown.send_audio, &m.sound_trouble) {
+            ui.colored_label(Color32::from_rgb(255, 200, 90), t);
         }
         if s.software_encoder {
             ui.label(RichText::new(format!("{mac}\u{2019}s hardware encoder is busy or not responding, so streams run at up to 60 fps at Standard.")).small().color(Color32::from_rgb(255, 200, 90)));
@@ -740,26 +781,48 @@ fn virtual_desktop_words(v: &sill_proto::VirtualDesktopState, on: bool, unpaired
     format!("Tap Desktop to step to it. It is here only while a device shows it.{}", size.unwrap_or_default())
 }
 
+fn audio_words(on: Option<bool>, muted: bool, mac: &str) -> String {
+    let first = match on {
+        Some(true) => format!("Beta. Every connected device hears what streams, and {mac} keeps playing it too."),
+        Some(false) => format!("Beta. Turn this on to hear what streams on every connected device; {mac} keeps playing it too."),
+        None => return format!("Beta. Update Sill on {mac} to hear its sound on this computer."),
+    };
+    let mute = format!(" Mute silences it on this computer alone; {mac} keeps sending and playing it.");
+    first + &mute + if muted { " This computer is muted." } else { "" }
+}
+
 /// This computer's own switches: kept here, never the Mac's settings.
 fn this_computer(ui: &mut egui::Ui, m: &Model, mac: &str, intents: &mut Vec<UiIntent>) {
     let p = &m.prefs;
-    let mut switch = |ui: &mut egui::Ui, on: bool, enabled: bool, label: &str, pick: fn(bool) -> PrefPick| {
-        let mut v = on;
-        if ui.add_enabled(enabled, egui::Checkbox::new(&mut v, label)).changed() {
-            intents.push(UiIntent::Pref(pick(v)));
-        }
-    };
     if m.clipboard.offered {
-        switch(ui, m.clipboard.on, true, "Share clipboard with the Mac", PrefPick::ShareClipboard);
+        pref(ui, m.clipboard.on, true, "Share clipboard with the Mac", PrefPick::ShareClipboard, intents);
         note(ui, "Text you copy here can be pasted on the Mac, and the other way round.");
         if m.clipboard.offers_images {
-            ui.indent("images", |ui| switch(ui, m.clipboard.images, m.clipboard.on, "Include images", PrefPick::ClipboardImages));
+            ui.indent("images", |ui| pref(ui, m.clipboard.images, m.clipboard.on, "Include images", PrefPick::ClipboardImages, intents));
         }
     } else if !m.proven {
         note(ui, &format!("Pair with {mac} to share the clipboard and files."));
     }
+    pref(ui, p.mute_sound, true, "Mute the Mac\u{2019}s sound here", PrefPick::MuteSound, intents);
+    if let Some(r) = &m.microphone {
+        share(ui, r, "Share Microphone", UiIntent::ShareMicrophone, intents);
+    }
+    if let Some(r) = &m.camera {
+        share(ui, r, "Share Camera (beta)", UiIntent::ShareCamera, intents);
+        if r.on {
+            ui.indent("mirror", |ui| pref(ui, p.mirror_camera, true, "Mirror Camera", PrefPick::MirrorCamera, intents));
+        }
+    }
+    if m.offers.native_touch {
+        pref(ui, p.native_touch, true, "Native Touch", PrefPick::NativeTouch, intents);
+        note(ui, &if p.native_touch {
+            format!("On a touchscreen, apps on {mac} feel your fingers as touches and decide what they do.")
+        } else {
+            "On a touchscreen, tap what you want to click, drag to scroll, touch and hold then drag to drag, and touch and hold to right-click.".into()
+        });
+    }
     let needs_newer = format!("Needs a newer Sill for Mac on {mac}.");
-    switch(ui, p.bring_to_desktop, m.offers.desktop_pick, "Bring Windows to the Desktop", PrefPick::BringToDesktop);
+    pref(ui, p.bring_to_desktop, m.offers.desktop_pick, "Bring Windows to the Desktop", PrefPick::BringToDesktop, intents);
     if !m.offers.desktop_pick {
         note(ui, &needs_newer);
     } else {
@@ -768,13 +831,122 @@ fn this_computer(ui: &mut egui::Ui, m: &Model, mac: &str, intents: &mut Vec<UiIn
             (true, true) => "A window or app you pick comes to the Desktop you\u{2019}re showing, in front and filling it; the menu bar and Dock stay in view.",
             (true, false) => "A window or app you pick comes to the Desktop you\u{2019}re showing, in front, at its own size.",
         });
-        ui.indent("fill", |ui| switch(ui, p.bring_fill, p.bring_to_desktop, "Fill the Desktop", PrefPick::BringFill));
+        ui.indent("fill", |ui| pref(ui, p.bring_fill, p.bring_to_desktop, "Fill the Desktop", PrefPick::BringFill, intents));
     }
-    switch(ui, p.start_on_virtual, m.offers.desktop_start, "Start on the Virtual Desktop", PrefPick::StartOnVirtual);
+    pref(ui, p.start_on_virtual, m.offers.desktop_start, "Start on the Virtual Desktop", PrefPick::StartOnVirtual, intents);
     note(ui, if m.offers.desktop_start { "From the next connection on." } else { &needs_newer });
-    switch(ui, p.game_controllers, true, "Game Controller", PrefPick::GameControllers);
+    pref(ui, p.game_controllers, true, "Game Controller", PrefPick::GameControllers, intents);
     note(ui, &m.pads_note);
-    switch(ui, p.ask_before_files, true, "Ask before saving files from the Mac", PrefPick::AskBeforeFiles);
+    pref(ui, p.ask_before_files, true, "Ask before saving files from the Mac", PrefPick::AskBeforeFiles, intents);
+    pref(ui, p.sync_folder, true, "Sync the Sill Folder", PrefPick::SyncFolder, intents);
+    note(ui, &sill_ui_state::sync::line(&m.sync, mac, "~/Sill Folder"));
+}
+
+fn pref(ui: &mut egui::Ui, on: bool, enabled: bool, label: &str, pick: fn(bool) -> PrefPick, intents: &mut Vec<UiIntent>) {
+    let mut v = on;
+    if ui.add_enabled(enabled, egui::Checkbox::new(&mut v, label)).changed() {
+        intents.push(UiIntent::Pref(pick(v)));
+    }
+}
+
+fn share(ui: &mut egui::Ui, r: &sill_ui_state::ShareRow, label: &str, set: fn(bool) -> UiIntent, intents: &mut Vec<UiIntent>) {
+    let mut v = r.on;
+    ui.horizontal(|ui| {
+        if ui.add_enabled(r.enabled, egui::Checkbox::new(&mut v, label)).changed() {
+            intents.push(set(v));
+        }
+        if r.live {
+            ui.colored_label(Color32::from_rgb(120, 220, 140), "\u{23fa} in use");
+        }
+    });
+    note(ui, &r.note);
+}
+
+/// The Connection Test: start, how it goes, and what came of the last one.
+fn connection_test(ctx: &egui::Context, m: &Model, l: &mut Local, connected: bool, intents: &mut Vec<UiIntent>) {
+    use sill_ui_state::conntest as t;
+    if !l.test_open || !connected {
+        return;
+    }
+    let mac = if m.mac_name.is_empty() { "the Mac" } else { &m.mac_name };
+    let v = t::Viewer::here(mac);
+    let room = (ctx.screen_rect().height() - 120.0).max(200.0);
+    let colour = |x: Option<t::Verdict>| match x {
+        Some(t::Verdict::Good) => Color32::from_rgb(120, 220, 140),
+        Some(t::Verdict::Fair) => Color32::from_rgb(255, 200, 90),
+        Some(t::Verdict::Poor) => Color32::from_rgb(255, 120, 110),
+        None => Color32::GRAY,
+    };
+    egui::Window::new("Connection Test").open(&mut l.test_open).collapsible(false).default_width(380.0).default_pos([SIDE_WIDTH + 32.0, 60.0]).vscroll(true).max_height(room).show(ctx, |ui| {
+        if let Some(live) = &m.test.live {
+            for s in &live.steps {
+                ui.horizontal(|ui| {
+                    ui.label(v.step(*s));
+                    match live.said.iter().find(|x| x.0 == *s) {
+                        Some((_, words)) => _ = ui.label(RichText::new(words).color(Color32::LIGHT_GRAY)),
+                        None if live.step == *s => _ = ui.spinner(),
+                        None => {}
+                    }
+                });
+            }
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+            let top = live.curve.iter().copied().fold(1.0, f32::max);
+            let step = rect.width() / live.curve.len().max(40) as f32;
+            let points = live.curve.iter().enumerate().map(|(i, y)| egui::pos2(rect.left() + i as f32 * step, rect.bottom() - y / top * rect.height())).collect();
+            ui.painter().line(points, egui::Stroke::new(1.5_f32, Color32::from_rgb(120, 180, 255)));
+            ui.horizontal(|ui| {
+                if ui.button("Stop").clicked() {
+                    intents.push(UiIntent::ConnectionTest(false));
+                }
+                ui.label(t::seconds_left(live.left));
+            });
+            note(ui, &t::running_note(mac));
+            return;
+        }
+        if let Some(r) = &m.test.report {
+            ui.label(RichText::new(t::headline(r)).heading().color(colour(t::overall(r).map(|o| o.0))));
+            ui.label(t::answer(r, &v));
+            for p in t::PARTS {
+                let x = t::verdict(p, r);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(v.part(p)).strong());
+                    ui.colored_label(colour(x), t::word(x));
+                });
+                note(ui, &t::line(p, r, &v));
+            }
+            let todo = t::advice(r, &v);
+            if !todo.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("What to Do").strong());
+                todo.iter().for_each(|a| _ = ui.label(a));
+            }
+            ui.separator();
+            ui.checkbox(&mut l.test_figures, "All Figures");
+            if l.test_figures {
+                for (p, rows) in t::figures(r, &v) {
+                    ui.label(RichText::new(v.part(p)).strong());
+                    egui::Grid::new(("figures", p as u8)).num_columns(2).show(ui, |ui| {
+                        for (name, value) in rows {
+                            ui.label(RichText::new(name).small().color(Color32::GRAY));
+                            ui.label(RichText::new(value).small());
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            let label = if m.test.report.is_some() { "Test Again" } else { "Start Test" };
+            if ui.button(label).clicked() {
+                intents.push(UiIntent::ConnectionTest(true));
+            }
+            if m.test.report.is_some() && ui.button("Copy Results").on_hover_text(t::COPY_NOTE).clicked() {
+                intents.push(UiIntent::CopyTest);
+            }
+        });
+        note(ui, &t::start_note(m.away, !m.offers.connection_test, mac));
+    });
 }
 
 /// The Files window; what the Mac offers shows whether or not it is open.

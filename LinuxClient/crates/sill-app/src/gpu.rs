@@ -47,7 +47,7 @@ impl Gpu {
             None => {
                 let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("sill"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
                     required_limits: limits,
                     memory_hints: wgpu::MemoryHints::default(),
                     trace: wgpu::Trace::Off,

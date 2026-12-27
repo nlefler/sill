@@ -11,6 +11,7 @@ pub mod keymap;
 pub mod mods;
 pub mod pointer;
 pub mod scroll;
+pub mod touch;
 
 pub use engine::{moves_pointer, Delta, InputConfig, InputEngine};
 pub use feed::PointerFeed;
@@ -19,3 +20,4 @@ pub use keymap::hid_usage;
 pub use mods::{MacMod, ModifierMap, Side};
 pub use pointer::{video_rect, Button, Pointer, Rect, MOVE_INTERVAL};
 pub use scroll::{Phase, ScrollConfig, Scroller};
+pub use touch::{DirectTouch, Fingers, TouchAct};

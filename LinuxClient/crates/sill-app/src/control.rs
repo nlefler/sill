@@ -2,11 +2,14 @@
 //! keyframe asks, runs the controller (picks, settings, the Desktop auto-ask), dials and pairs, browses for
 //! Macs, runs the reconnect ladder, and publishes a [`Model`] for the window.
 
+use crate::conntest::{Setup, Tester};
 use crate::files::{FilesWorker, Host, Msg as FileMsg};
 use crate::pads::PadInput;
 use crate::record::Recording;
 use crate::pipeline::{DecodeMsg, DecodeNote};
 use crate::seam::{AppCommand, UiEvent, UiSink};
+use crate::sharing::{Devices, Sharing};
+use crate::sound::SoundWorker;
 use sill_discovery::policy::{dial_hosts_for, reconnect_matches};
 use sill_discovery::{classify, connect_by_address, connect_saved, reconnect, Browser, BrowserEvent, ConnectOutcome, DialConfig, Row, RowClass, RowTable};
 use sill_discovery::{ReconnectEnd, ReconnectInputs, Supervisor};
@@ -18,6 +21,7 @@ use sill_net::pairing::{pair_with_code, pair_with_link, PairLink, PairOptions};
 use sill_net::saved::{SavedMac, SavedMacs};
 use sill_net::{CloseReason, Command, ConnectOptions, Event, Fingerprint, Identity, PairError, PinMode, Session, SessionConfig, SessionHandle, StatsExtra};
 use sill_proto::{PadState, ParameterSets, StreamSource};
+use sill_ui_state::conntest::{copy_text, TestView};
 use sill_ui_state::files::FilesView;
 use sill_ui_state::{Clip, ConnState, Controller, Effect, MacRow, Model, PairingView, Prefs, UiIntent};
 use std::sync::mpsc::Sender;
@@ -45,6 +49,8 @@ pub struct Link {
     pub prefs: Option<std::path::PathBuf>,
     /// Where files from the Mac go, and recordings.
     pub files: std::path::PathBuf,
+    /// The Sill Folder; what a sync removes goes beside it.
+    pub sync_folder: std::path::PathBuf,
     pub recordings: std::path::PathBuf,
 }
 
@@ -61,8 +67,10 @@ pub struct Control {
     pub link: Option<Link>,
     /// The local clipboard; `None` leaves the clipboard unshared.
     pub clipboard: Option<Box<dyn crate::clipboard::ClipboardBackend>>,
+    pub devices: Devices,
 }
 
+#[allow(clippy::large_enum_variant)] // a few at a time, never stored
 enum Job {
     Line(String),
     Reconnected(ReconnectEnd),
@@ -73,6 +81,7 @@ enum Job {
     /// The dialog's choice.
     Chosen(Vec<std::path::PathBuf>),
     Recorded(Result<Vec<std::path::PathBuf>, String>),
+    Test(TestView),
 }
 
 struct Rc {
@@ -120,7 +129,28 @@ struct Hub {
     hidden: bool,
     /// A line of the hub's own, until a time.
     notice: Option<(String, f64)>,
+    sound: SoundWorker,
+    sound_trouble: Option<String>,
+    sharing: Sharing,
+    camera_second: (f64, Option<(i64, i64, i64)>),
+    test: Option<Tester>,
+    test_view: TestView,
     dirty: bool,
+}
+
+/// Seconds since 1970 as "2026-12-26 09:30 UTC".
+fn utc(at: f64) -> String {
+    let s = at.max(0.0) as i64;
+    let (days, s) = (s / 86_400, s % 86_400);
+    // The Gregorian calendar in eras of 400 years, each year begun in March.
+    let z = days + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + z.div_euclid(146_097) * 400 + (m <= 2) as i64;
+    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", s / 3600, s % 3600 / 60)
 }
 
 pub fn options(link: &Link, pin: PinMode, prefs: &Prefs) -> ConnectOptions {
@@ -141,8 +171,9 @@ pub async fn run(mut c: Control) {
     let current = c.link.as_mut().and_then(|l| l.current.take());
     let prefs = c.link.as_ref().and_then(|l| l.prefs.as_deref()).map(Prefs::load).unwrap_or_default();
     let folder = c.link.as_ref().map_or_else(crate::files::default_folder, |l| l.files.clone());
+    let sync_folder = c.link.as_ref().map(|l| l.sync_folder.clone());
     let files_tx = jobs_tx.clone();
-    let files = FilesWorker::spawn(folder, move |v| {
+    let files = FilesWorker::spawn(folder, sync_folder, move |v| {
         let _ = files_tx.send(Job::Files(v));
     });
     let mut hub = Hub {
@@ -183,9 +214,17 @@ pub async fn run(mut c: Control) {
         sets: None,
         recording: None,
         hidden: false,
+        sound: SoundWorker::spawn(c.devices.sound.clone()),
+        sound_trouble: None,
+        sharing: Sharing::new(c.devices),
+        camera_second: (0.0, None),
+        test: None,
+        test_view: TestView::default(),
         notice: None,
         dirty: true,
     };
+    hub.sound.mute(hub.ctl.prefs.mute_sound);
+    hub.test_view.report = hub.test_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| sill_proto::decode_json(&b));
     let mut session = c.session.take();
     if let Some(s) = &session {
         hub.install(s, "Mac".into());
@@ -266,6 +305,9 @@ impl Hub {
         self.files.send(FileMsg::Session(Some(s.handle.clone())));
         self.files_host = Host::default();
         self.sets = None;
+        self.sound.session();
+        self.sharing.stop();
+        self.test = None;
         self.viewport = ViewportSender::new();
         if let Some((p, hz)) = self.last_panel {
             self.viewport.set(now, p, hz, self.remote, None);
@@ -337,6 +379,7 @@ impl Hub {
             Event::Frame { timestamp, is_keyframe, payload } => {
                 self.got_frames = true;
                 self.streaming = true;
+                self.sound.frame(timestamp);
                 self.ctl.on_frame(is_keyframe);
                 if let Some((r, ..)) = &mut self.recording {
                     r.frame(&payload, timestamp, is_keyframe);
@@ -373,6 +416,12 @@ impl Hub {
             }
             Event::FileTransfer(t) => self.files.send(FileMsg::Transfer(t)),
             Event::FileChunk(c) => self.files.send(FileMsg::Chunk(c)),
+            Event::Audio { message, stamp, came } => self.sound.audio(message, stamp, came),
+            Event::CameraDemand(d) => {
+                self.ctl.on_camera_demand(d);
+                self.sharing.demand(d);
+                self.share();
+            }
             Event::Pong(rtt) => self.stats.lock().unwrap().record_rtt(now, rtt * 1000.0),
             Event::Goodbye(g) => {
                 if let (Some(link), Some(id)) = (self.link.as_mut(), self.current.clone()) {
@@ -400,10 +449,15 @@ impl Hub {
         self.handle = None;
         self.ctl.session_ended();
         self.files.send(FileMsg::Session(None));
+        self.sound.session();
+        self.sharing.stop();
+        self.test = None;
         self.recording = None; // its thread closes the file and says so
+        let mut again = false;
         let mac = self.current.clone().and_then(|id| self.link.as_ref().and_then(|l| l.saved.get(&id).cloned()));
         match mac {
             Some(m) if reason.reconnects() && m.can_connect() => {
+                again = true;
                 let mut sup = Supervisor::new(&m.name);
                 sup.session_ended(now, &reason);
                 self.conn = ConnState::Reconnecting(sup.line().unwrap_or_else(|| format!("Reconnecting to {}\u{2026}", m.name)));
@@ -414,6 +468,9 @@ impl Hub {
                 self.current = None;
             }
             _ => self.conn = ConnState::Ended(words),
+        }
+        if !again {
+            self.ctl.sharing_off();
         }
         self.dirty = true;
     }
@@ -505,13 +562,49 @@ impl Hub {
         }
         if let Some(h) = &self.handle {
             let screen_hz = self.last_panel.and_then(|(_, hz)| hz).map(|h| h.round() as i64);
-            h.set_stats_extra(StatsExtra { recording: self.recording.is_some(), shown: Some(s.presented_fps), screen_hz, overtaken: Some(s.dropped_per_s) });
+            let sound = self.sound.status();
+            let camera = self.camera_second.1;
+            h.set_stats_extra(StatsExtra {
+                recording: self.recording.is_some(),
+                shown: Some(s.presented_fps),
+                screen_hz,
+                overtaken: Some(s.dropped_per_s),
+                audio_behind_ms: sound.second.map(|s| s.0),
+                audio_late: sound.second.map(|s| s.1),
+                camera_fps: camera.map(|c| c.0),
+                camera_kbps: camera.map(|c| c.1),
+                camera_dropped: camera.map(|c| c.2),
+            });
+            let hz = self.last_panel.and_then(|(_, hz)| hz).unwrap_or(60.0);
+            self.sound.link(s.rtt_ms.map_or(0.0, |(m, _)| m as f64 / 1000.0), self.remote, hz, s.presented_fps as f64);
+            self.dirty |= sound.trouble != self.sound_trouble;
+            self.sound_trouble = sound.trouble;
         }
+        self.share_tick(now);
         self.recording_tick(now);
         let worst = s.rtt_ms.map(|(_, max)| max);
         if self.recovery.consider(now, self.active, self.streaming, recovery::answer_wait(worst)) == Decision::AskNow {
             self.send(Command::RequestKeyframe);
         }
+    }
+
+    /// Capture what the controller says is wanted now.
+    fn share(&mut self) {
+        let Some(h) = self.handle.clone() else { return };
+        self.sharing.microphone(self.ctl.microphone_records(), &h);
+        self.sharing.camera(self.ctl.camera_captures(), self.ctl.prefs.mirror_camera, self.remote, &h);
+    }
+
+    fn share_tick(&mut self, now: f64) {
+        let (mic, cam) = self.sharing.trouble();
+        let effects = self.ctl.sharing_trouble(mic, cam);
+        if !effects.is_empty() {
+            self.apply(effects);
+        }
+        if now - self.camera_second.0 >= 1.0 {
+            self.camera_second = (now, self.sharing.take_second());
+        }
+        self.share();
     }
 
     /// A recording begins on a keyframe: ask until one comes. Its clock shows by the second.
@@ -546,6 +639,9 @@ impl Hub {
             locked: self.ctl.switcher.locked.is_some(),
             away: self.remote,
             ask_before: self.ctl.prefs.ask_before_files,
+            sync_on: self.ctl.prefs.sync_folder,
+            sync: list.and_then(|l| l.sync),
+            paired: self.ctl.ledger.host().and_then(|h| h.session_paired),
         };
         if h != self.files_host {
             self.files_host = h.clone();
@@ -596,6 +692,7 @@ impl Hub {
                 }
                 Effect::Hub(i) => self.hub_intent(i),
                 Effect::SavePrefs => {
+                    self.sound.mute(self.ctl.prefs.mute_sound);
                     if let Some(Err(e)) = self.link.as_ref().and_then(|l| l.prefs.as_ref()).map(|p| self.ctl.prefs.save(p)) {
                         eprintln!("sill: preferences: {e}");
                     }
@@ -642,6 +739,9 @@ impl Hub {
                     self.tell_hidden();
                     return;
                 }
+                if matches!(i, UiIntent::ShareMicrophone(true) | UiIntent::ShareCamera(true)) {
+                    self.sharing.retry();
+                }
                 let effects = self.ctl.intent(now, i);
                 self.apply(effects);
             }
@@ -659,6 +759,10 @@ impl Hub {
         m.macs = self.mac_rows();
         m.pairing = self.pairing.clone();
         m.files = self.files_view.clone();
+        m.sync = self.files_view.sync.clone();
+        m.test = self.test_view.clone();
+        m.away = self.remote;
+        m.sound_trouble = self.sound_trouble.clone();
         m.recording = self.recording.as_ref().map(|(_, since, _)| self.now() - since);
         if let Some((line, _)) = &self.notice {
             m.notice = Some(line.clone());
@@ -768,9 +872,39 @@ impl Hub {
                 self.tell_hidden();
             }
             UiIntent::Record(true) => self.record(),
+            UiIntent::ConnectionTest(false) => self.test = None,
+            UiIntent::ConnectionTest(true) => self.connection_test(),
+            UiIntent::CopyTest => {
+                if let (Some(w), Some(r)) = (&self.clip, &self.test_view.report) {
+                    w.write(Clip::Text(copy_text(r, &utc(r.at))));
+                }
+            }
             _ => {}
         }
         self.dirty = true;
+    }
+
+    /// Where the last test is kept.
+    fn test_file(&self) -> Option<std::path::PathBuf> {
+        Some(self.link.as_ref()?.prefs.as_ref()?.with_file_name("connection-test.json"))
+    }
+
+    fn connection_test(&mut self) {
+        let Some(handle) = self.handle.clone().filter(|_| self.test_view.live.is_none()) else { return };
+        let shown = self.stats.lock().unwrap().snapshot(self.now()).total_presented > 0;
+        let jobs = self.jobs.clone();
+        let setup = Setup {
+            handle,
+            away: self.remote,
+            takes: self.ctl.switcher.list.as_ref().and_then(|l| l.connection_test).unwrap_or(0) >= 1,
+            stream: self.ctl.ledger.host().and_then(|h| h.stream.clone()),
+            stats: self.stats.clone(),
+            clock: self.clock,
+            shows: shown && !self.hidden,
+        };
+        self.test = Some(Tester::start(setup, move |v| {
+            let _ = jobs.send(Job::Test(v));
+        }));
     }
 
     fn tell_hidden(&mut self) {
@@ -967,10 +1101,22 @@ impl Hub {
                     ReconnectEnd::Cancelled => None,
                 }
             }
+            Job::Test(v) => {
+                self.dirty = true;
+                if let Some(r) = v.report {
+                    if let Some(Err(e)) = self.test_file().map(|p| std::fs::write(p, sill_proto::encode_json(&r))) {
+                        eprintln!("sill: the connection test: {e}");
+                    }
+                    self.test_view.report = Some(r);
+                }
+                self.test_view.live = v.live;
+                None
+            }
             Job::Dialed(r) => {
                 self.dirty = true;
                 match r {
                     Ok((session, label, mac_id)) => {
+                        self.ctl.sharing_off();
                         self.current = mac_id;
                         self.install(&session, label);
                         Some(session)

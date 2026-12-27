@@ -69,6 +69,12 @@ pub struct SettingsView {
     pub unpaired: bool,
     /// How the picture gets here, as the Mac sees it.
     pub link: Option<String>,
+    /// Why the Mac sends no sound although it is on, in its words.
+    pub audio_note: Option<String>,
+    /// Why every device gets the standard picture although HDR is chosen: the one that can't show it.
+    pub hdr_without: Option<String>,
+    /// The Mac has HDR to offer.
+    pub hdr_offered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +145,18 @@ pub struct Model {
     pub pads_note: String,
     /// A recording runs, since this many seconds.
     pub recording: Option<f64>,
+    /// Why the Mac's sound does not play here although it comes.
+    pub sound_trouble: Option<String>,
+    /// Share Microphone and Share Camera; none while the Mac is locked or not here.
+    pub microphone: Option<crate::ShareRow>,
+    pub camera: Option<crate::ShareRow>,
+    /// Fingers go as fingers now.
+    pub native_touch: bool,
+    pub sync: crate::sync::SyncView,
+    pub test: crate::conntest::TestView,
     /// The clipboard, files and controllers need the pairing this session lacks.
+    /// Away from home: a VPN or the internet.
+    pub away: bool,
     pub proven: bool,
 }
 
@@ -150,6 +167,9 @@ pub struct Offers {
     pub app_dates: bool,
     pub stats: bool,
     pub special_keys: bool,
+    pub native_touch: bool,
+    pub sync: bool,
+    pub connection_test: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,6 +207,13 @@ impl Default for Model {
             files: Default::default(),
             pads_note: String::new(),
             recording: None,
+            sound_trouble: None,
+            microphone: None,
+            camera: None,
+            native_touch: false,
+            sync: Default::default(),
+            test: Default::default(),
+            away: false,
             proven: false,
         }
     }
@@ -217,6 +244,8 @@ pub enum SettingPick {
     VirtualDisplay(bool),
     VirtualDesktop(bool),
     FillPicture(bool),
+    SendAudio(bool),
+    Hdr(bool),
 }
 
 /// What the window asks for. Connection intents are the hub's; the rest the controller's.
@@ -261,6 +290,12 @@ pub enum UiIntent {
     /// Take the files the Mac offers, or not.
     AnswerFiles(bool),
     CancelFiles,
+    ShareMicrophone(bool),
+    ShareCamera(bool),
+    /// Start a Connection Test, or stop the one that runs.
+    ConnectionTest(bool),
+    /// The last test's figures as text, on the clipboard.
+    CopyTest,
     /// Start or stop recording the stream to a file.
     Record(bool),
     /// A Mac menu opened: fetch its items (id and the title shown).

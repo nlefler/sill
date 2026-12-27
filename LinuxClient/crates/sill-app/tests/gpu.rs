@@ -37,6 +37,7 @@ fn solid(w: u32, h: u32, yuv: (u8, u8, u8), color: ColorInfo) -> VideoFrame {
         height: h,
         y: vec![yuv.0; (w * h) as usize],
         uv: [yuv.1, yuv.2].repeat((w.div_ceil(2) * h.div_ceil(2)) as usize),
+        deep: false,
         timestamp: 0.0,
         color,
         prime: None,
@@ -59,7 +60,7 @@ fn yuv_to_rgb_matches_the_matrices_and_ranges() {
     for (matrix, kr, kb) in [(Matrix::Bt709, 0.2126, 0.0722), (Matrix::Bt601, 0.299, 0.114), (Matrix::Bt2020, 0.2627, 0.0593)] {
         for full in [false, true] {
             for c in colors {
-                let f = solid(32, 32, encode(c, kr, kb, full), ColorInfo { matrix, full_range: full });
+                let f = solid(32, 32, encode(c, kr, kb, full), ColorInfo { matrix, full_range: full, transfer: Default::default() });
                 r.upload(&f);
                 let img = r.render_to_image((32, 32), 1.0, None);
                 let want = [(c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8];
@@ -154,4 +155,46 @@ fn the_hud_draws_in_the_top_left_corner() {
     r.set_hud(None);
     let img = r.render_to_image((64, 64), 1.0, None);
     assert!(near(px(&img, 64, 12, 12), [255, 255, 255], 1));
+}
+
+fn hdr_pair() -> VideoFrame {
+    let c = sill_media::clip::embedded_pq();
+    let mut d = sill_media::Decoder::new(sill_media::DecoderPref::Software).unwrap();
+    d.set_parameter_sets(&c.params);
+    d.decode(&c.frames[0].payload, 0.0, true).frame.expect("a picture")
+}
+
+#[test]
+fn hdr_goes_past_white_on_an_hdr_target_and_ends_at_it_on_another() {
+    let Ok(g) = Gpu::headless() else { return eprintln!("SKIP hdr test") };
+    let f = hdr_pair();
+    let at = |x: u32| (96 * 320 + x) as usize;
+    let mut r = Renderer::new(g.device.clone(), g.queue.clone(), wgpu::TextureFormat::Rgba16Float);
+    r.upload(&f);
+    let img = r.render_to_light((320, 192));
+    let (white, bright) = (img[at(40)], img[at(280)]);
+    // 100 nits is the Mac's ordinary white, and so this screen's; 1000 nits is ten times that.
+    assert!(white[..3].iter().all(|v| (v - 1.0).abs() < 0.06), "{white:?}");
+    assert!(bright[..3].iter().all(|v| (v - 10.0).abs() < 0.6), "{bright:?}");
+    // An ordinary picture and black are as they were.
+    r.upload(&solid(320, 192, (235, 128, 128), ColorInfo::default()));
+    assert!((r.render_to_light((320, 192))[at(40)][0] - 1.0).abs() < 0.01);
+    r.upload(&solid(320, 192, (126, 128, 128), ColorInfo::default()));
+    assert!((r.render_to_light((320, 192))[at(40)][0] - 0.2140).abs() < 0.01, "a middle grey, in light");
+    assert!(near(px(&r.render_to_image((320, 192), 1.0, None), 320, 40, 96), [128, 128, 128], 1));
+    let mut r = Renderer::new(g.device.clone(), g.queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+    r.upload(&f);
+    let img = r.render_to_image((320, 192), 1.0, None);
+    assert!(near(px(&img, 320, 40, 96), [255, 255, 255], 6) && near(px(&img, 320, 280, 96), [255, 255, 255], 0));
+}
+
+#[test]
+fn hdr_without_sixteen_bit_textures_is_shown_by_its_upper_bits() {
+    let Ok(g) = Gpu::headless() else { return eprintln!("SKIP hdr test") };
+    let ask = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::default().using_resolution(g.adapter.limits()), ..Default::default() };
+    let (device, queue) = pollster::block_on(g.adapter.request_device(&ask)).unwrap();
+    let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba16Float);
+    r.upload(&hdr_pair());
+    let v = r.render_to_light((320, 192))[96 * 320 + 40][0];
+    assert!((v - 1.0).abs() < 0.08, "{v}");
 }

@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use sill_media::cursor::{self, CursorImage};
-use sill_media::{Matrix, VideoFrame};
+use sill_media::{Matrix, Transfer, VideoFrame};
 use crate::zerocopy::Importer;
 use sill_media::zerocopy as zc;
 use std::sync::Arc;
@@ -16,13 +16,14 @@ use crate::zerocopy::Imported;
 struct QuadUniform {
     rect: [f32; 4],
     params: [f32; 4],
-    /// Video: the part of the texture the picture covers (x, y), the rest is alignment padding.
+    /// Video: the part of the texture the picture covers (x, y), the rest is alignment padding; what a sample of 1.0 is
+    /// in 8-bit codes; the curve.
     crop: [f32; 4],
 }
 
 impl QuadUniform {
     fn new(rect: [f32; 4], params: [f32; 4]) -> Self {
-        QuadUniform { rect, params, crop: [1.0, 1.0, 0.0, 0.0] }
+        QuadUniform { rect, params, crop: [1.0, 1.0, 255.0, 0.0] }
     }
 }
 
@@ -30,6 +31,8 @@ struct VideoTex {
     /// The shown size.
     w: u32,
     h: u32,
+    /// 16-bit textures.
+    deep: bool,
     /// Textures uploaded from memory (none for an imported dmabuf).
     y: Option<wgpu::Texture>,
     uv: Option<wgpu::Texture>,
@@ -45,6 +48,13 @@ struct Overlay {
     bind: wgpu::BindGroup,
 }
 
+/// The window before it is turned into light.
+struct Scene {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -53,6 +63,8 @@ pub struct Renderer {
     video_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     video_uniform: wgpu::Buffer,
+    /// A quad over the whole target.
+    whole: wgpu::Buffer,
     video: Option<VideoTex>,
     color_params: [f32; 4],
     /// The shown part of the video texture (an imported dmabuf is the aligned surface).
@@ -61,8 +73,20 @@ pub struct Renderer {
     cursor: Option<(CursorImage, Overlay)>,
     hud: Option<Overlay>,
     format: wgpu::TextureFormat,
+    /// An HDR target (`Rgba16Float`, linear light): the window is drawn here first, as every other one is.
+    light: Option<(wgpu::RenderPipeline, std::cell::RefCell<Option<Scene>>)>,
     /// The video area in window pixels (x, y, w, h); the whole window when none.
     area: Option<(f64, f64, f64, f64)>,
+}
+
+/// A 16-bit float.
+fn half(h: u16) -> f32 {
+    let (sign, e, m) = (if h >> 15 == 1 { -1.0 } else { 1.0 }, (h >> 10 & 31) as i32, (h & 1023) as f32 / 1024.0);
+    sign * match e {
+        0 => m * 2f32.powi(-14),
+        31 => f32::INFINITY,
+        _ => (1.0 + m) * 2f32.powi(e - 15),
+    }
 }
 
 fn matrix_k(m: Matrix) -> (f32, f32) {
@@ -143,6 +167,7 @@ impl Renderer {
         };
         let video_pipeline = pipeline("video", &video_bgl, "fs_video", None);
         let overlay_pipeline = pipeline("overlay", &overlay_bgl, "fs_overlay", Some(wgpu::BlendState::ALPHA_BLENDING));
+        let light = (format == wgpu::TextureFormat::Rgba16Float).then(|| (pipeline("light", &overlay_bgl, "fs_light", None), Default::default()));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -153,6 +178,11 @@ impl Renderer {
             contents: bytemuck::bytes_of(&QuadUniform::new([0.0; 4], [0.0; 4])),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let whole = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole"),
+            contents: bytemuck::bytes_of(&QuadUniform::new([-1.0, -1.0, 1.0, 1.0], [0.0; 4])),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         Renderer {
             device,
             queue,
@@ -161,13 +191,16 @@ impl Renderer {
             video_bgl,
             sampler,
             video_uniform,
+            whole,
             video: None,
             color_params: [0.2126, 0.0722, 0.0, 0.0],
-            crop: [1.0, 1.0, 0.0, 0.0],
+            crop: [1.0, 1.0, 255.0, 0.0],
             importer: None,
             cursor: None,
             hud: None,
-            format, area: None,
+            format,
+            light,
+            area: None,
         }
     }
 
@@ -183,7 +216,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | if format == wgpu::TextureFormat::Rgba16Float { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::COPY_DST },
             view_formats: &[],
         })
     }
@@ -210,14 +243,18 @@ impl Renderer {
             return self.import(frame, prime);
         }
         let (w, h) = (frame.width, frame.height);
-        if frame.y.len() < (w * h) as usize || w == 0 || h == 0 {
+        if frame.y.len() < frame.y_stride() * h as usize || w == 0 || h == 0 {
             return false;
         }
-        let same = matches!(&self.video, Some(v) if (v.w, v.h) == (w, h) && v.y.is_some());
+        // Without 16-bit textures a picture of ten bits is shown by its upper eight.
+        let deep = frame.deep && self.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let cut = |d: &[u8]| -> Vec<u8> { d.iter().skip(1).step_by(2).copied().collect() };
+        let (fy, fuv) = if frame.deep && !deep { (cut(&frame.y).into(), cut(&frame.uv).into()) } else { (std::borrow::Cow::from(&frame.y), std::borrow::Cow::from(&frame.uv)) };
+        let same = matches!(&self.video, Some(v) if (v.w, v.h, v.deep) == (w, h, deep) && v.y.is_some());
         if !same {
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            let y = self.make_tex("luma", w, h, wgpu::TextureFormat::R8Unorm);
-            let uv = self.make_tex("chroma", cw, ch, wgpu::TextureFormat::Rg8Unorm);
+            let y = self.make_tex("luma", w, h, if deep { wgpu::TextureFormat::R16Unorm } else { wgpu::TextureFormat::R8Unorm });
+            let uv = self.make_tex("chroma", cw, ch, if deep { wgpu::TextureFormat::Rg16Unorm } else { wgpu::TextureFormat::Rg8Unorm });
             let view = |t: &wgpu::Texture| t.create_view(&Default::default());
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("video"),
@@ -229,21 +266,28 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.video = Some(VideoTex { w, h, y: Some(y), uv: Some(uv), _imported: None, bind });
+            self.video = Some(VideoTex { w, h, deep, y: Some(y), uv: Some(uv), _imported: None, bind });
         }
         let v = self.video.as_ref().unwrap();
         let (ty, tuv) = (v.y.as_ref().unwrap(), v.uv.as_ref().unwrap());
-        self.write_tex(ty, &frame.y, w, w, h);
+        let b = 1 + deep as u32;
+        self.write_tex(ty, &fy, w * b, w, h);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        if frame.uv.len() >= (cw * ch * 2) as usize {
-            self.write_tex(tuv, &frame.uv, cw * 2, cw, ch);
+        if fuv.len() >= (cw * ch * 2 * b) as usize {
+            self.write_tex(tuv, &fuv, cw * 2 * b, cw, ch);
         }
         self.crop = [1.0, 1.0, 0.0, 0.0];
-        self.set_color(frame);
+        self.set_color(frame, deep);
         true
     }
 
-    fn set_color(&mut self, frame: &VideoFrame) {
+    fn set_color(&mut self, frame: &VideoFrame, deep: bool) {
+        self.crop[2] = if deep { 65535.0 / 256.0 } else { 255.0 };
+        self.crop[3] = match frame.color.transfer {
+            Transfer::Sdr => 0.0,
+            Transfer::Pq => 1.0,
+            Transfer::Hlg => 2.0,
+        };
         let (kr, kb) = matrix_k(frame.color.matrix);
         self.color_params = [kr, kb, if frame.color.full_range { 1.0 } else { 0.0 }, 0.0];
     }
@@ -268,8 +312,8 @@ impl Renderer {
                 });
                 let c = zc::crop_scale((frame.width, frame.height), imp.coded);
                 self.crop = [c[0], c[1], 0.0, 0.0];
-                self.set_color(frame);
-                self.video = Some(VideoTex { w: frame.width, h: frame.height, y: None, uv: None, _imported: Some(imp), bind });
+                self.set_color(frame, frame.deep);
+                self.video = Some(VideoTex { w: frame.width, h: frame.height, deep: frame.deep, y: None, uv: None, _imported: Some(imp), bind });
                 true
             }
             Err(e) => {
@@ -334,6 +378,40 @@ impl Renderer {
 
     /// As [`render`](Self::render), then `extra` draws on top of the picture (the panels), after the picture's pass was submitted.
     pub fn render_with(&self, view: &wgpu::TextureView, size: (u32, u32), scale_factor: f64, pointer: Option<(f64, f64)>, extra: &mut dyn FnMut(&wgpu::TextureView)) {
+        let Some((pipeline, scene)) = &self.light else { return self.draw(view, size, scale_factor, pointer, extra) };
+        let mut scene = scene.borrow_mut();
+        if scene.as_ref().is_none_or(|s| s.size != size) {
+            let view = self.make_tex("scene", size.0, size.1, wgpu::TextureFormat::Rgba16Float).create_view(&Default::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.whole.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            *scene = Some(Scene { size, view, bind });
+        }
+        let s = scene.as_ref().unwrap();
+        self.draw(&s.view, size, scale_factor, pointer, extra);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("light"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &s.bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn draw(&self, view: &wgpu::TextureView, size: (u32, u32), scale_factor: f64, pointer: Option<(f64, f64)>, extra: &mut dyn FnMut(&wgpu::TextureView)) {
         let win = (size.0 as f64, size.1 as f64);
         let mut video_rect = None;
         if let Some(v) = &self.video {
@@ -384,12 +462,34 @@ impl Renderer {
         extra(view);
     }
 
+    /// An HDR target's linear light, read back: 1.0 is ordinary white (tests).
+    pub fn render_to_light(&self, size: (u32, u32)) -> Vec<[f32; 4]> {
+        let raw = self.read_back(size, 1.0, None, &mut |_| {});
+        raw.as_chunks::<8>().0.iter().map(|p| std::array::from_fn(|i| half(u16::from_le_bytes([p[2 * i], p[2 * i + 1]])))).collect()
+    }
+
     /// Render into a fresh offscreen texture of the renderer's format and read it back as RGBA (tests, `--dump`).
     pub fn render_to_image(&self, size: (u32, u32), scale_factor: f64, pointer: Option<(f64, f64)>) -> Vec<u8> {
         self.render_to_image_with(size, scale_factor, pointer, &mut |_| {})
     }
 
     pub fn render_to_image_with(&self, size: (u32, u32), scale_factor: f64, pointer: Option<(f64, f64)>, extra: &mut dyn FnMut(&wgpu::TextureView)) -> Vec<u8> {
+        let mut out = self.read_back(size, scale_factor, pointer, extra);
+        if self.light.is_some() {
+            // What is brighter than white ends at it, as in an ordinary picture.
+            let code = |v: f32| if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            out = out.as_chunks::<2>().0.iter().map(|h| (code(half(u16::from_le_bytes(*h)).clamp(0.0, 1.0)) * 255.0).round() as u8).collect();
+        }
+        if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+            for p in out.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+        }
+        out
+    }
+
+    fn read_back(&self, size: (u32, u32), scale_factor: f64, pointer: Option<(f64, f64)>, extra: &mut dyn FnMut(&wgpu::TextureView)) -> Vec<u8> {
+        let bytes = self.format.block_copy_size(None).unwrap_or(4);
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -401,7 +501,7 @@ impl Renderer {
             view_formats: &[],
         });
         self.render_with(&tex.create_view(&Default::default()), size, scale_factor, pointer, extra);
-        let row = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let row = (size.0 * bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: (row * size.1) as u64,
@@ -423,17 +523,12 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::Wait);
         rx.recv().expect("map callback").expect("map");
         let data = slice.get_mapped_range();
-        let mut out = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+        let mut out = Vec::with_capacity((size.0 * size.1 * bytes) as usize);
         for r in 0..size.1 {
-            out.extend_from_slice(&data[(r * row) as usize..(r * row + size.0 * 4) as usize]);
+            out.extend_from_slice(&data[(r * row) as usize..(r * row + size.0 * bytes) as usize]);
         }
         drop(data);
         buf.unmap();
-        if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
-            for p in out.as_chunks_mut::<4>().0 {
-                p.swap(0, 2);
-            }
-        }
         out
     }
 }

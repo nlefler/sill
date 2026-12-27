@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn slot_replaces_and_reports() {
         let s = FrameSlot::default();
-        let fr = || VideoFrame { width: 2, height: 2, y: vec![0; 4], uv: vec![0; 2], timestamp: 0.0, color: Default::default(), prime: None };
+        let fr = || VideoFrame { width: 2, height: 2, y: vec![0; 4], uv: vec![0; 2], deep: false, timestamp: 0.0, color: Default::default(), prime: None };
         assert!(!s.put(fr()));
         assert!(s.put(fr()));
         assert!(s.take().is_some() && s.take().is_none());

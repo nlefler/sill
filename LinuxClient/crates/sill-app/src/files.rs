@@ -5,10 +5,13 @@
 //! What arrives goes to `Downloads/Sill`: into a partial file first, and under its own name only once it is whole.
 //! Nothing there is ever overwritten.
 
+use crate::sync::{Disk, State};
 use ring::{digest, rand::SecureRandom};
 use sill_net::{b64, Command, SessionHandle};
-use sill_proto::{FileChunk, FileTransfer, OfferedFile};
+use sill_proto::{FileChunk, FileTransfer, OfferedFile, SyncStep};
 use sill_ui_state::files::*;
+use sill_ui_state::sync::{self, SyncView};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,11 @@ pub struct Host {
     pub locked: bool,
     pub away: bool,
     pub ask_before: bool,
+    /// This computer's switch for the Sill Folder, the window list's `sync` (0: the Mac's switch is off), and whether the
+    /// Mac takes this session as a paired one.
+    pub sync_on: bool,
+    pub sync: Option<i64>,
+    pub paired: Option<bool>,
 }
 
 /// How long a line about something finished stays.
@@ -47,6 +55,11 @@ const NOTE_SECS: f64 = 10.0;
 /// The desktop's download folder, else `~/Downloads`; with `Sill` under it.
 pub fn default_folder() -> PathBuf {
     desktop_folder("XDG_DOWNLOAD_DIR", "Downloads")
+}
+
+/// `Sill Folder` in the home folder, as on the Mac.
+pub fn sync_folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(sync::FOLDER_NAME)
 }
 
 /// The folder `user-dirs.dirs` names `key`, else `fallback` in the home folder; with `Sill` under it.
@@ -72,7 +85,7 @@ fn free_space(dir: &Path) -> Option<u64> {
     Some(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
-fn random_id() -> u32 {
+pub(crate) fn random_id() -> u32 {
     let mut b = [0u8; 4];
     ring::rand::SystemRandom::new().fill(&mut b).expect("the system's random numbers");
     u32::from_be_bytes(b)
@@ -100,12 +113,34 @@ fn keep(part: &Path, dir: &Path, name: &str) -> std::io::Result<String> {
 struct Incoming {
     rx: Receiver,
     partial: Option<(PathBuf, File, digest::Context)>,
+    /// A Sill Folder offer: what each file is and may replace.
+    sync: Option<HashMap<u32, OfferedFile>>,
 }
 
 struct Outgoing {
     tx: Sender,
     paths: Vec<PathBuf>,
     open: Option<(usize, File, digest::Context)>,
+    /// Files of the Sill Folder, `paths` inside it.
+    sync: bool,
+}
+
+/// The Sill Folder's rounds on this session.
+struct Rounds {
+    disk: Disk,
+    /// This session has a listing of this computer's: only then are the Mac's plan and offers taken.
+    listed: bool,
+    /// How deep it went, and the files it named.
+    depth: usize,
+    files: HashMap<String, (u64, String)>,
+    sent_at: Option<f64>,
+    retry_at: Option<f64>,
+    signature: u64,
+    listed_at: f64,
+    skipped: usize,
+    unread: usize,
+    state: SyncView,
+    was_on: bool,
 }
 
 struct Worker<V: Fn(FilesView)> {
@@ -117,6 +152,7 @@ struct Worker<V: Fn(FilesView)> {
     host: Host,
     incoming: Option<Incoming>,
     outgoing: Option<Outgoing>,
+    rounds: Option<Rounds>,
     /// This computer's own Get Files, waiting for the person at the Mac.
     pick: Option<(u32, f64)>,
     note: Option<(String, f64)>,
@@ -132,7 +168,7 @@ pub struct FilesWorker {
 
 impl FilesWorker {
     /// `show` gets the view after every change, on the worker's thread.
-    pub fn spawn(folder: PathBuf, show: impl Fn(FilesView) + Send + 'static) -> FilesWorker {
+    pub fn spawn(folder: PathBuf, sync_folder: Option<PathBuf>, show: impl Fn(FilesView) + Send + 'static) -> FilesWorker {
         let (tx, rx) = channel();
         let (clock, last_input) = (Instant::now(), Arc::new(AtomicU64::new(0)));
         let mut w = Worker {
@@ -144,6 +180,20 @@ impl FilesWorker {
             host: Host::default(),
             incoming: None,
             outgoing: None,
+            rounds: sync_folder.map(|f| Rounds {
+                disk: Disk::new(f),
+                listed: false,
+                depth: 1,
+                files: HashMap::new(),
+                sent_at: None,
+                retry_at: None,
+                signature: 0,
+                listed_at: 0.0,
+                skipped: 0,
+                unread: 0,
+                state: SyncView::Syncing,
+                was_on: false,
+            }),
             pick: None,
             note: None,
             last_input: last_input.clone(),
@@ -212,7 +262,7 @@ impl<V: Fn(FilesView)> Worker<V> {
             }
             Msg::Send(paths) => self.offer(paths, now),
             Msg::Get => {
-                if self.gets() && self.incoming.is_none() && self.pick.is_none() {
+                if self.gets() && self.incoming.as_ref().is_none_or(|i| i.sync.is_some()) && self.pick.is_none() {
                     let id = random_id();
                     self.pick = Some((id, now));
                     self.send(Command::FileTransfer(FileTransfer::pick(id)));
@@ -235,6 +285,9 @@ impl<V: Fn(FilesView)> Worker<V> {
     }
 
     fn end_session(&mut self) {
+        if let Some(r) = &mut self.rounds {
+            (r.listed, r.was_on) = (false, false);
+        }
         let acts = self.incoming.as_mut().map(|i| i.rx.stop(reason::LOST, false));
         self.receive(acts.unwrap_or_default(), &[]);
         let acts = self.outgoing.as_mut().map(|o| o.tx.stop(reason::LOST, false));
@@ -254,6 +307,12 @@ impl<V: Fn(FilesView)> Worker<V> {
         let ours = |id: u32| t.transfer == Some(id);
         match t.op.as_str() {
             "offer" => self.offered(&t, now),
+            "syncPlan" => self.planned(t, now),
+            "syncAsk" => {
+                if let Some(r) = self.rounds.as_mut().filter(|r| r.listed) {
+                    r.retry_at = Some(now);
+                }
+            }
             "answer" | "ack" | "done" if self.outgoing.as_ref().is_some_and(|o| ours(o.tx.transfer)) => {
                 let o = &mut self.outgoing.as_mut().unwrap().tx;
                 let acts = match t.op.as_str() {
@@ -289,6 +348,7 @@ impl<V: Fn(FilesView)> Worker<V> {
 
     fn offer(&mut self, paths: Vec<PathBuf>, now: f64) {
         let mac = self.mac().to_string();
+        self.yield_sync();
         if self.outgoing.is_some() {
             return self.say(reason_line(reason::BUSY, &mac, None, None));
         }
@@ -307,7 +367,7 @@ impl<V: Fn(FilesView)> Worker<V> {
                     while files.iter().any(|f| f.id == id) {
                         id = random_id();
                     }
-                    files.push(OfferedFile { id, name: clean_name(&name), size: m.len(), kind: None });
+                    files.push(OfferedFile { id, name: clean_name(&name), size: m.len(), ..Default::default() });
                 }
                 Ok(_) => return self.say(format!("\u{201c}{}\u{201d} is a folder. Sill sends files.", clean_name(&name))),
                 Err(_) => return self.say(reason_line(reason::CANT_READ, &mac, Some(&clean_name(&name)), None)),
@@ -321,7 +381,7 @@ impl<V: Fn(FilesView)> Worker<V> {
             return self.say(reason_line(reason::TOO_BIG, &mac, None, None));
         }
         self.note = None;
-        self.outgoing = Some(Outgoing { tx, paths, open: None });
+        self.outgoing = Some(Outgoing { tx, paths, open: None, sync: false });
         self.send(Command::FileTransfer(offer));
     }
 
@@ -341,7 +401,7 @@ impl<V: Fn(FilesView)> Worker<V> {
                 Act::Send(t) => self.send(Command::FileTransfer(t)),
                 Act::SendPart { file, offset, count } => {
                     let o = self.outgoing.as_mut().unwrap();
-                    match read_part(o, file, offset, count) {
+                    match read_part(o, self.rounds.as_ref().map(|r| &r.disk), file, offset, count) {
                         Ok(bytes) => {
                             let f = &o.tx.files[file];
                             let c = FileChunk { id: f.id, total: f.size, offset, bytes };
@@ -362,6 +422,10 @@ impl<V: Fn(FilesView)> Worker<V> {
                     let t = FileTransfer::end(o.tx.transfer, o.tx.files[file].id, b64::url_encode(sha.as_ref()));
                     self.send(Command::FileTransfer(t));
                 }
+                Act::Completed(_) | Act::Ended { .. } if self.outgoing.as_ref().is_some_and(|o| o.sync) => {
+                    self.outgoing = None;
+                    self.sync_moved();
+                }
                 Act::Completed(kept) => {
                     self.outgoing = None;
                     self.say(format!("Sent {} to {}, in {DEFAULT_PLACE}.", count_words(kept.len()), self.mac()));
@@ -380,11 +444,11 @@ impl<V: Fn(FilesView)> Worker<V> {
 
     fn offered(&mut self, t: &FileTransfer, now: f64) {
         let Some(id) = t.transfer else { return };
-        // The Sill Folder's own offers are for a device that keeps one.
-        if t.sync == Some(true) {
-            return self.send(Command::FileTransfer(FileTransfer::refused(id, "off")));
-        }
         let Some(o) = offer(t) else { return self.send(Command::FileTransfer(FileTransfer::refused(id, reason::DAMAGED))) };
+        if t.sync == Some(true) {
+            return self.sync_offered(o, now);
+        }
+        self.yield_sync();
         let asked = o.asked && self.pick.is_some_and(|(p, at)| p == id && now - at <= PANEL_LIMIT + PICK_SLACK);
         if asked {
             self.pick = None;
@@ -400,7 +464,7 @@ impl<V: Fn(FilesView)> Worker<V> {
             return;
         }
         self.note = None;
-        self.incoming = Some(Incoming { rx: Receiver::new(o, now), partial: None });
+        self.incoming = Some(Incoming { rx: Receiver::new(o, now), partial: None, sync: None });
         if how == Answer::Accept {
             let acts = self.incoming.as_mut().unwrap().rx.accept(now);
             self.receive(acts, &[]);
@@ -413,11 +477,18 @@ impl<V: Fn(FilesView)> Worker<V> {
             match act {
                 Act::Send(t) => self.send(Command::FileTransfer(t)),
                 Act::Open(_) => {
-                    let path = self.folder.join(format!(".sill-{:08x}.part", random_id()));
-                    let made = std::fs::create_dir_all(&self.folder).and_then(|_| std::fs::OpenOptions::new().write(true).create_new(true).open(&path));
+                    let syncs = self.incoming.as_ref().is_some_and(|i| i.sync.is_some());
+                    let made = match self.rounds.as_ref().filter(|_| syncs) {
+                        Some(r) => r.disk.stage(),
+                        None => {
+                            let path = self.folder.join(format!(".sill-{:08x}.part", random_id()));
+                            let f = std::fs::create_dir_all(&self.folder).and_then(|_| std::fs::OpenOptions::new().write(true).create_new(true).open(&path));
+                            f.map(|f| (path, f))
+                        }
+                    };
                     let i = self.incoming.as_mut().unwrap();
                     match made {
-                        Ok(f) => i.partial = Some((path, f, digest::Context::new(&digest::SHA256))),
+                        Ok((path, f)) => i.partial = Some((path, f, digest::Context::new(&digest::SHA256))),
                         Err(_) => {
                             let acts = i.rx.stop(reason::CANT_SAVE, true);
                             return self.receive(acts, &[]);
@@ -441,7 +512,17 @@ impl<V: Fn(FilesView)> Worker<V> {
                         Some((path, f, d)) => {
                             drop(f);
                             let whole = b64::url_encode(d.finish().as_ref()) == sha;
-                            let kept = if whole { keep(&path, &self.folder, &i.rx.names[n]).map_err(|_| reason::CANT_SAVE) } else { Err(reason::DAMAGED) };
+                            let id = i.rx.offer.files[n].id;
+                            let kept = match (i.sync.as_ref().map(|s| &s[&id]), &mut self.rounds) {
+                                _ if !whole => Err(reason::DAMAGED),
+                                (Some(m), Some(r)) if m.sha256.as_deref() == Some(sha.as_str()) => {
+                                    // What is there changed meanwhile: left for the next round.
+                                    r.disk.place(&path, &m.name, m.base.as_deref().filter(|b| !b.is_empty()), &sha, now);
+                                    Ok(m.name.clone())
+                                }
+                                (Some(_), _) => Err(reason::DAMAGED),
+                                (None, _) => keep(&path, &self.folder, &i.rx.names[n]).map_err(|_| reason::CANT_SAVE),
+                            };
                             if kept.is_err() {
                                 let _ = std::fs::remove_file(&path);
                             }
@@ -456,6 +537,10 @@ impl<V: Fn(FilesView)> Worker<V> {
                     if let Some((path, ..)) = self.incoming.as_mut().and_then(|i| i.partial.take()) {
                         let _ = std::fs::remove_file(path);
                     }
+                }
+                Act::Completed(_) | Act::Ended { .. } if self.incoming.as_ref().is_some_and(|i| i.sync.is_some()) => {
+                    self.incoming = None;
+                    self.sync_moved();
                 }
                 Act::Completed(kept) => {
                     self.incoming = None;
@@ -472,6 +557,203 @@ impl<V: Fn(FilesView)> Worker<V> {
         }
     }
 
+    // ---- the Sill Folder (docs/files-sync-plan.md, DeviceFiles.swift)
+
+    fn syncs(&self) -> bool {
+        let h = &self.host;
+        self.rounds.is_some() && h.sync_on && !h.locked && h.sync.unwrap_or(0) >= 1 && h.paired == Some(true) && self.session.as_ref().is_some_and(|s| s.proven())
+    }
+
+    fn sync_view(&self) -> SyncView {
+        let h = &self.host;
+        let connected = self.session.is_some();
+        match (&self.rounds, h.sync) {
+            (None, _) => SyncView::Off,
+            (_, None) if connected => SyncView::Older,
+            (_, Some(..=0)) if connected => SyncView::MacOff,
+            _ if !h.sync_on => SyncView::Off,
+            _ if connected && h.paired == Some(false) => SyncView::Unpaired,
+            (Some(r), _) if self.syncs() => r.state.clone(),
+            _ => SyncView::Waiting,
+        }
+    }
+
+    fn sync_moving(&self) -> bool {
+        self.outgoing.as_ref().is_some_and(|o| o.sync) || self.incoming.as_ref().is_some_and(|i| i.sync.is_some())
+    }
+
+    fn stop_sync(&mut self, why: &'static str) {
+        let acts = self.outgoing.as_mut().filter(|o| o.sync).map(|o| o.tx.stop(why, true));
+        self.sending(acts.unwrap_or_default());
+        let acts = self.incoming.as_mut().filter(|i| i.sync.is_some()).map(|i| i.rx.stop(why, true));
+        self.receive(acts.unwrap_or_default(), &[]);
+    }
+
+    /// A person's files go first: the folder's stop, and it lists again once these are done.
+    fn yield_sync(&mut self) {
+        if self.sync_moving() {
+            self.stop_sync(reason::BUSY);
+            let now = self.now();
+            self.rounds.as_mut().unwrap().retry_at = Some(now);
+        }
+    }
+
+    /// Files moved either way: the Mac asks for the next listing, and this is for an ask that is lost.
+    fn sync_moved(&mut self) {
+        let (now, moving) = (self.now(), self.sync_moving());
+        if let Some(r) = self.rounds.as_mut().filter(|_| !moving) {
+            r.retry_at = Some(now + 2.0 * sync::LOOK_EVERY);
+        }
+    }
+
+    fn sync_tick(&mut self, now: f64) {
+        let on = self.syncs();
+        let Some(r) = &mut self.rounds else { return };
+        if on != r.was_on {
+            r.was_on = on;
+            (r.listed, r.sent_at, r.retry_at) = (false, None, on.then_some(now));
+            if on {
+                r.state = SyncView::Syncing;
+                r.disk.clean_staging();
+            } else if self.session.is_some() {
+                self.stop_sync("off");
+            }
+        }
+        let busy = self.outgoing.is_some() || self.incoming.is_some() || self.pick.is_some();
+        let r = self.rounds.as_mut().unwrap();
+        if r.sent_at.is_some_and(|t| now - t > sync::ANSWER_WAIT) {
+            (r.sent_at, r.retry_at) = (None, Some(now));
+        }
+        if !on || r.sent_at.is_some() || busy {
+            return;
+        }
+        let due = match r.retry_at {
+            Some(t) => now >= t,
+            None => now - r.listed_at >= sync::LOOK_EVERY && (now - r.listed_at >= sync::LIST_EVERY || r.disk.signature() != r.signature),
+        };
+        if due {
+            self.sync_list(now);
+        }
+    }
+
+    fn sync_list(&mut self, now: f64) {
+        let depth = if self.host.sync.unwrap_or(0) >= 2 { sync::MAX_DEPTH } else { 1 };
+        let r = self.rounds.as_mut().unwrap();
+        r.listed_at = now;
+        // Taken before the listing: what changes while it is read is seen by the next look.
+        r.signature = r.disk.signature();
+        let ready = r.disk.prepare();
+        let l = r.disk.list(depth);
+        let wait = |r: &mut Rounds, why| (r.retry_at, r.state) = (Some(now + sync::RETRY), why);
+        if !ready || l.unknown {
+            return wait(r, SyncView::Unreadable);
+        }
+        // Which of too many items are listed would shift with each new one: no listing.
+        if l.overflow {
+            return wait(r, SyncView::Refused(reason::TOO_MANY.into()));
+        }
+        let files = l.entries.iter().filter(|e| e.folder != Some(true)).map(|e| (e.name.clone(), (e.size, e.sha256.clone()))).collect();
+        let list = r.disk.token().map(|t| FileTransfer::sync_list(t, l.entries, l.skipped as i64, l.held, depth as i64));
+        let Some(list) = list.filter(|l| l.payload().is_some()) else { return wait(r, SyncView::Unreadable) };
+        (r.files, r.depth, r.skipped, r.unread) = (files, depth, l.skipped, l.unreadable);
+        (r.listed, r.sent_at, r.retry_at) = (true, Some(now), None);
+        if !matches!(r.state, SyncView::InSync { .. }) {
+            r.state = SyncView::Syncing;
+        }
+        self.send(Command::FileTransfer(list));
+    }
+
+    /// The Mac's plan: its refusal, or this computer's steps in order, then the files it asked for.
+    fn planned(&mut self, t: FileTransfer, now: f64) {
+        let moving = self.sync_moving();
+        let Some(r) = self.rounds.as_mut().filter(|r| r.listed && r.was_on) else { return };
+        r.sent_at = None;
+        if let (None, Some(why)) = (&t.steps, &t.reason) {
+            // Busy ends with an ask of the Mac's, or with a look that comes anyway.
+            if why == reason::BUSY {
+                r.retry_at = Some(now + 2.0 * sync::LOOK_EVERY);
+            } else {
+                (r.retry_at, r.state) = (Some(now + sync::RETRY), SyncView::Refused(why.clone()));
+            }
+            return;
+        }
+        let steps = t.steps.unwrap_or_default();
+        let none = steps.is_empty();
+        let fits = |p: &str| sync::valid(p, r.depth);
+        let steps: Vec<SyncStep> = steps.into_iter().filter(|s| fits(&s.name) && s.to.as_deref().is_none_or(fits)).collect();
+        let mut sends = vec![];
+        for s in steps {
+            if s.op == "send" {
+                sends.push(s);
+            } else {
+                r.disk.apply(&s);
+            }
+        }
+        let count = |n: Option<i64>| n.unwrap_or(0).clamp(0, sync::MAX_ENTRIES as i64) as usize;
+        r.state = if none && !moving {
+            SyncView::InSync { skipped: r.skipped + count(t.skipped), unread: r.unread + count(t.unreadable), folders: r.depth > 1 }
+        } else {
+            SyncView::Syncing
+        };
+        self.sync_send(sends, now);
+    }
+
+    /// The files the plan asked for, each still as the listing had it, as one offer.
+    fn sync_send(&mut self, steps: Vec<SyncStep>, now: f64) {
+        if self.outgoing.is_some() {
+            return;
+        }
+        let r = self.rounds.as_mut().unwrap();
+        let mut files: Vec<OfferedFile> = vec![];
+        for s in steps.into_iter().take(MAX_FILES) {
+            let Some(&(size, _)) = r.files.get(&s.name).filter(|f| f.1 == s.sha256) else { continue };
+            if r.disk.state(&s.name) != State::File(s.sha256.clone()) {
+                continue;
+            }
+            let mut id = random_id();
+            while files.iter().any(|f| f.id == id) {
+                id = random_id();
+            }
+            files.push(OfferedFile { id, name: s.name, size, sha256: Some(s.sha256), ..Default::default() });
+        }
+        if files.is_empty() {
+            return;
+        }
+        let transfer = random_id();
+        let (tx, _) = Sender::new(transfer, files.clone(), None, now);
+        self.outgoing = Some(Outgoing { tx, paths: vec![], open: None, sync: true });
+        self.send(Command::FileTransfer(FileTransfer::sync_offer(transfer, files)));
+    }
+
+    /// The Mac's files for the folder: taken at once, every one a path and a digest this side's own listing allows.
+    fn sync_offered(&mut self, o: Offer, now: f64) {
+        let mut keys = std::collections::HashSet::new();
+        let hash = |s: &str| b64::url_decode(s).is_some_and(|b| b.len() == 32);
+        let depth = self.rounds.as_ref().filter(|r| r.listed && r.was_on).map(|r| r.depth);
+        let fits = depth.is_some_and(|d| {
+            o.files.len() <= MAX_FILES
+                && o.files.iter().all(|f| {
+                    let base = f.base.as_deref().filter(|b| !b.is_empty()).is_none_or(hash);
+                    sync::valid(&f.name, d) && keys.insert(sync::key(&f.name)) && f.size <= sync::MAX_FILE && base && f.sha256.as_deref().is_some_and(hash)
+                })
+        });
+        let why = if self.incoming.is_some() {
+            reason::BUSY
+        } else if !fits {
+            reason::DECLINED
+        } else if free_space(&self.rounds.as_ref().unwrap().disk.folder).is_some_and(|f| f < o.total.saturating_add(KEEP_FREE)) {
+            reason::NO_ROOM
+        } else {
+            let moves = o.files.iter().map(|f| (f.id, f.clone())).collect();
+            let mut rx = Receiver::new(o, now);
+            let acts = rx.accept(now);
+            self.incoming = Some(Incoming { rx, partial: None, sync: Some(moves) });
+            self.rounds.as_mut().unwrap().state = SyncView::Syncing;
+            return self.receive(acts, &[]);
+        };
+        self.send(Command::FileTransfer(FileTransfer::refused(o.transfer, why)));
+    }
+
     // ---- time, and what the window shows
 
     fn tick(&mut self) {
@@ -481,6 +763,7 @@ impl<V: Fn(FilesView)> Worker<V> {
         let acts = self.outgoing.as_mut().map(|o| o.tx.tick(now)).unwrap_or_default();
         self.sending(acts);
         self.pump();
+        self.sync_tick(now);
         if self.pick.is_some_and(|(_, at)| now - at > PANEL_LIMIT + PICK_SLACK) {
             self.pick = None;
         }
@@ -494,12 +777,12 @@ impl<V: Fn(FilesView)> Worker<V> {
         let part = |done: u64, all: u64| if all == 0 { 0.0 } else { (done as f64 / all as f64) as f32 };
         let what = |n: usize, bytes: u64| format!("{} ({})", count_words(n), size_words(bytes));
         let (mut moving, mut offered) = (None, None);
-        if let Some(o) = &self.outgoing {
+        if let Some(o) = self.outgoing.as_ref().filter(|o| !o.sync) {
             let all = what(o.tx.files.len(), o.tx.total());
             let line = if o.tx.phase == Phase::Asking { format!("Offering {all} to {mac}\u{2026}") } else { format!("Sending {all} to {mac}") };
             moving = Some((line, part(o.tx.acked, o.tx.total())));
         }
-        if let Some(i) = &self.incoming {
+        if let Some(i) = self.incoming.as_ref().filter(|i| i.sync.is_none()) {
             let all = what(i.rx.names.len(), i.rx.offer.total);
             if i.rx.phase == Phase::Asking {
                 let names = i.rx.names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
@@ -510,7 +793,9 @@ impl<V: Fn(FilesView)> Worker<V> {
             }
         }
         let note = self.note.as_ref().map(|(t, _)| t.clone()).or_else(|| self.pick.map(|_| format!("Choose files on {mac}.")));
-        FilesView { sends: self.sends() && self.outgoing.is_none(), gets: self.gets() && self.incoming.is_none() && self.pick.is_none(), note, moving, offered }
+        let sends = self.sends() && self.outgoing.as_ref().is_none_or(|o| o.sync);
+        let gets = self.gets() && self.incoming.as_ref().is_none_or(|i| i.sync.is_some()) && self.pick.is_none();
+        FilesView { sends, gets, note, moving, offered, sync: self.sync_view() }
     }
 
     fn publish(&mut self) {
@@ -534,10 +819,14 @@ fn with_message(mut acts: Vec<Act>, t: &FileTransfer, mac: &str) -> Vec<Act> {
     acts
 }
 
-fn read_part(o: &mut Outgoing, file: usize, offset: u64, count: usize) -> std::io::Result<Vec<u8>> {
+fn read_part(o: &mut Outgoing, disk: Option<&Disk>, file: usize, offset: u64, count: usize) -> std::io::Result<Vec<u8>> {
     if o.open.as_ref().is_none_or(|(i, ..)| *i != file) {
         debug_assert_eq!(offset, 0);
-        o.open = Some((file, File::open(&o.paths[file])?, digest::Context::new(&digest::SHA256)));
+        let f = match disk.filter(|_| o.sync) {
+            Some(d) => d.open(&o.tx.files[file].name)?,
+            None => File::open(&o.paths[file])?,
+        };
+        o.open = Some((file, f, digest::Context::new(&digest::SHA256)));
     }
     let (_, f, d) = o.open.as_mut().unwrap();
     let mut bytes = vec![0u8; count];
@@ -577,7 +866,7 @@ mod tests {
             });
             let view = Arc::new(Mutex::new(FilesView::default()));
             let v2 = view.clone();
-            let w = FilesWorker::spawn(dir.join("Sill"), move |v| *v2.lock().unwrap() = v);
+            let w = FilesWorker::spawn(dir.join("Sill"), Some(dir.join(sync::FOLDER_NAME)), move |v| *v2.lock().unwrap() = v);
             w.send(Msg::Session(Some(s.handle.clone())));
             w.send(Msg::Host(Host { mac: "Mini".into(), files: Some(2), ask_before, ..Default::default() }));
             Rig { rt, host, s, w, view, dir }
@@ -585,10 +874,14 @@ mod tests {
 
         /// Feed the session's file messages to the worker until the view passes `done`.
         fn until(&mut self, done: impl Fn(&FilesView) -> bool) -> FilesView {
+            self.wait(|v, _| done(v))
+        }
+
+        fn wait(&mut self, done: impl Fn(&FilesView, &[sill_proto::Message]) -> bool) -> FilesView {
             let end = Instant::now() + Duration::from_secs(10);
             loop {
                 let v = self.view.lock().unwrap().clone();
-                if done(&v) {
+                if done(&v, &self.host.received()) {
                     return v;
                 }
                 assert!(Instant::now() < end, "timed out: {v:?}");
@@ -652,7 +945,7 @@ mod tests {
         let mut r = Rig::new("offer", true);
         r.until(|v| v.gets);
         let tell = |t: FileTransfer| Msg::Transfer(t);
-        let file = |id, size| OfferedFile { id, name: "../evil.sh".into(), size, kind: None };
+        let file = |id, size| OfferedFile { id, name: "../evil.sh".into(), size, ..Default::default() };
         r.w.send(tell(FileTransfer::offer(5, vec![file(1, 3)], None)));
         let v = r.until(|v| v.offered.is_some());
         assert_eq!(v.offered.as_deref(), Some("Mini offers 1 file (3 bytes): File..-evil.sh"));
@@ -679,7 +972,7 @@ mod tests {
     fn a_lost_connection_leaves_no_partial() {
         let mut r = Rig::new("lost", false);
         r.until(|v| v.gets);
-        r.w.send(Msg::Transfer(FileTransfer::offer(5, vec![OfferedFile { id: 1, name: "a".into(), size: 10, kind: None }], None)));
+        r.w.send(Msg::Transfer(FileTransfer::offer(5, vec![OfferedFile { id: 1, name: "a".into(), size: 10, ..Default::default() }], None)));
         r.w.send(Msg::Chunk(FileChunk { id: 1, total: 10, offset: 0, bytes: b"abc".to_vec() }));
         let v = r.until(|v| v.moving.as_ref().is_some_and(|(_, p)| *p > 0.0));
         assert_eq!(v.moving.unwrap().0, "Getting 1 file (10 bytes) from Mini");
@@ -687,6 +980,54 @@ mod tests {
         r.w.send(Msg::Session(None));
         r.until(|v| noted(v, "ended"));
         assert!(r.saved().is_empty());
+    }
+
+    #[test]
+    fn the_sill_folder_syncs_both_ways() {
+        let mut r = Rig::new("sync", true);
+        let folder = r.dir.join(sync::FOLDER_NAME);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mine.txt"), b"mine").unwrap();
+        std::fs::write(folder.join("old.txt"), b"old").unwrap();
+        let tell = |r: &Rig, t: FileTransfer| r.w.send(Msg::Transfer(t));
+        let sent = |r: &Rig, op: &str| r.host.received().iter().filter(|m| m.kind == sill_proto::Kind::FileTransfer).filter_map(|m| FileTransfer::read(&m.payload)).filter(|t| t.op == op).collect::<Vec<_>>();
+        let file = |id, name: &str, b: &[u8], base: Option<&[u8]>| OfferedFile { id, name: name.into(), size: b.len() as u64, sha256: Some(modern::sha256(b)), base: base.map(modern::sha256), ..Default::default() };
+        // Before this computer listed, nothing of it is taken.
+        tell(&r, FileTransfer::sync_offer(3, vec![file(1, "x", b"x", None)]));
+        r.until(|v| v.sync == SyncView::Older);
+        r.w.send(Msg::Host(Host { mac: "Mini".into(), files: Some(2), sync_on: true, sync: Some(2), paired: Some(true), ..Default::default() }));
+        r.until(|v| matches!(v.sync, SyncView::InSync { skipped: 0, folders: true, .. }));
+        assert!(sent(&r, "answer").iter().any(|t| t.transfer == Some(3) && t.accept == Some(false)));
+        let list = sent(&r, "syncList").pop().unwrap();
+        assert_eq!(list.entries.unwrap().iter().map(|e| e.name.clone()).collect::<Vec<_>>(), ["mine.txt", "old.txt"]);
+        // A plan: one file goes to the Mac, one goes away, and a path outside the folder is never touched.
+        std::fs::write(r.dir.join("out.txt"), b"out").unwrap();
+        let step = |op: &str, name: &str, b: &[u8]| SyncStep { op: op.into(), name: name.into(), sha256: modern::sha256(b), ..Default::default() };
+        let steps = vec![step("remove", "old.txt", b"old"), step("remove", "../out.txt", b"out"), step("send", "mine.txt", b"mine")];
+        tell(&r, FileTransfer { op: "syncPlan".into(), steps: Some(steps), ..Default::default() });
+        let chunk = |m: &sill_proto::Message| m.kind == sill_proto::Kind::FileChunk && FileChunk::decode(&m.payload).unwrap().bytes == b"mine";
+        r.wait(|_, m| m.iter().any(chunk));
+        assert!(!folder.join("old.txt").exists() && r.dir.join("out.txt").exists() && r.dir.join(sync::REMOVED_NAME).join("old.txt").exists());
+        r.until(|v| v.sends);
+        // The Mac's files: one new, one over what is here, one over what is no longer here.
+        let offer = FileTransfer::sync_offer(8, vec![file(1, "new.txt", b"new", None), file(2, "mine.txt", b"theirs", Some(b"mine")), file(3, "gone.txt", b"g", Some(b"was"))]);
+        std::thread::sleep(Duration::from_millis(100));
+        tell(&r, offer);
+        for (id, b) in [(1, &b"new"[..]), (2, b"theirs"), (3, b"g")] {
+            r.w.send(Msg::Chunk(FileChunk { id, total: b.len() as u64, offset: 0, bytes: b.to_vec() }));
+            tell(&r, FileTransfer::end(8, id, modern::sha256(b)));
+        }
+        r.wait(|_, m| m.iter().filter_map(|m| FileTransfer::read(&m.payload)).any(|t| t.op == "done" && t.transfer == Some(8)));
+        assert_eq!(std::fs::read(folder.join("new.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(folder.join("mine.txt")).unwrap(), b"theirs");
+        assert!(!folder.join("gone.txt").exists());
+        assert_eq!(std::fs::read(r.dir.join(sync::REMOVED_NAME).join("mine.txt")).unwrap(), b"mine");
+        // The Mac asks for the next round.
+        let before = sent(&r, "syncList").len();
+        tell(&r, FileTransfer { op: "syncAsk".into(), ..Default::default() });
+        let lists = |m: &[sill_proto::Message]| m.iter().filter_map(|m| FileTransfer::read(&m.payload)).filter(|t| t.op == "syncList").count();
+        r.wait(|v, m| lists(m) > before && matches!(v.sync, SyncView::InSync { .. }));
+        assert!(r.view.lock().unwrap().note.is_none(), "a sync says nothing in Files");
     }
 
     #[test]

@@ -28,6 +28,14 @@ pub struct Prefs {
     pub game_controllers: bool,
     /// Ask before taking files the Mac offers.
     pub ask_before_files: bool,
+    /// The Mac's sound is silent on this computer alone.
+    pub mute_sound: bool,
+    /// Fingers go to the Mac as fingers, where it has a touchscreen for them.
+    pub native_touch: bool,
+    /// Keep the Sill Folder here the same as the Mac's.
+    pub sync_folder: bool,
+    /// The camera's picture goes flipped left to right.
+    pub mirror_camera: bool,
     pub app_order: AppOrder,
     /// Bundle IDs, in the order they were added.
     pub favorites: Vec<String>,
@@ -44,6 +52,10 @@ impl Default for Prefs {
             start_on_virtual: false,
             game_controllers: false,
             ask_before_files: true,
+            mute_sound: false,
+            native_touch: true,
+            sync_folder: false,
+            mirror_camera: false,
             app_order: AppOrder::Name,
             favorites: vec![],
         }
@@ -80,6 +92,10 @@ pub enum PrefPick {
     StartOnVirtual(bool),
     GameControllers(bool),
     AskBeforeFiles(bool),
+    MuteSound(bool),
+    NativeTouch(bool),
+    SyncFolder(bool),
+    MirrorCamera(bool),
     AppOrder(AppOrder),
     /// Add the app to the favorites, or take it out.
     Favorite(String),
@@ -95,6 +111,10 @@ impl Prefs {
             PrefPick::StartOnVirtual(v) => self.start_on_virtual = *v,
             PrefPick::GameControllers(v) => self.game_controllers = *v,
             PrefPick::AskBeforeFiles(v) => self.ask_before_files = *v,
+            PrefPick::MuteSound(v) => self.mute_sound = *v,
+            PrefPick::NativeTouch(v) => self.native_touch = *v,
+            PrefPick::SyncFolder(v) => self.sync_folder = *v,
+            PrefPick::MirrorCamera(v) => self.mirror_camera = *v,
             PrefPick::AppOrder(v) => self.app_order = *v,
             PrefPick::Favorite(b) => match self.favorites.iter().position(|f| f == b) {
                 Some(i) => {

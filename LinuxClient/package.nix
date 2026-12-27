@@ -18,6 +18,8 @@
   libxrandr,
   libxi,
   udev,
+  libpulseaudio,
+  fdk_aac,
 }:
 let
   ignored = [ "target" "result" ];
@@ -26,7 +28,7 @@ let
     filter = p: _type: !(builtins.elem (baseNameOf p) ignored);
   };
 
-  # winit, wgpu and VAAPI dlopen these at runtime, so RPATH does not find them.
+  # winit, wgpu, VAAPI and the sound dlopen these at runtime, so RPATH does not find them.
   runtimeLibs = [
     vulkan-loader
     libva
@@ -37,6 +39,8 @@ let
     libxrandr
     libxi
     udev
+    libpulseaudio # sound, and the microphone
+    fdk_aac # the microphone's encoder
   ];
 in
 rustPlatform.buildRustPackage {

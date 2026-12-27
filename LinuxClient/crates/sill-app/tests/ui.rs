@@ -67,6 +67,7 @@ fn quick_link(identity: Identity, saved: SavedMacs, current: Option<String>, bro
         current,
         prefs: Some(dir.join("preferences.json")),
         files: dir.join("files"),
+        sync_folder: dir.join("Sill Folder"),
         recordings: dir.join("recordings"),
     }
 }
@@ -93,7 +94,7 @@ impl Rig {
         let ui: UiSink = Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
         });
-        let client = client::start_with(rt.handle(), Some(session), Some(link), DecoderPref::Software, ui, false);
+        let client = client::start_with(rt.handle(), Some(session), Some(link), DecoderPref::Software, ui, false, sill_app::sharing::Devices::none());
         Rig { rt, host, client, rx, model: Model::default(), path }
     }
 
@@ -314,7 +315,7 @@ fn pairing_by_link_saves_the_mac_and_connects() {
     let ui: UiSink = Arc::new(move |e| {
         let _ = tx.lock().unwrap().send(e);
     });
-    let client = client::start_with(rt0.handle(), None, Some(link), DecoderPref::Software, ui, false);
+    let client = client::start_with(rt0.handle(), None, Some(link), DecoderPref::Software, ui, false, sill_app::sharing::Devices::none());
     let mut model = Model::default();
     let mut wait = |pred: &dyn Fn(&Model) -> bool| {
         let end = Instant::now() + Duration::from_secs(10);
@@ -350,7 +351,7 @@ fn a_wrong_code_shows_the_pairing_error_words() {
     let ui: UiSink = Arc::new(move |e| {
         let _ = tx.lock().unwrap().send(e);
     });
-    let client = client::start_with(rt0.handle(), None, Some(link), DecoderPref::Software, ui, false);
+    let client = client::start_with(rt0.handle(), None, Some(link), DecoderPref::Software, ui, false, sill_app::sharing::Devices::none());
     let _ = client.cmds.send(AppCommand::Intent(UiIntent::PairCode { address: format!("127.0.0.1:{}", host.port()), code: "000000000000".into() }));
     let end = Instant::now() + Duration::from_secs(10);
     let mut err = None;
@@ -407,6 +408,9 @@ fn connected_model() -> Model {
         .collect();
     m.apps = vec![sill_ui_state::AppEntry { name: "Safari".into(), bundle_id: "com.apple.Safari".into(), icon: None, favorite: true, windows: 2, minimized: 1 }];
     m.settings = Some(sill_ui_state::SettingsView {
+        audio_note: None,
+        hdr_without: None,
+        hdr_offered: false,
         shown: state(60).settings,
         pending: vec![],
         persistent: true,
@@ -673,4 +677,15 @@ fn the_font_has_every_symbol_the_panels_use() {
         let c = char::from_u32(u32::from_str_radix(part.split('}').next().unwrap(), 16).unwrap()).unwrap();
         assert!(g.ctx.fonts(|f| f.has_glyph(&id, c)), "no glyph for U+{:04X}", c as u32);
     }
+}
+
+#[test]
+fn the_sill_folder_syncs_once_it_is_switched_on() {
+    use sill_ui_state::sync::SyncView;
+    let mut r = modern();
+    assert!(r.until(5.0, |m| m.sync == SyncView::Off), "{:?}", r.model.sync);
+    r.intent(UiIntent::Pref(PrefPick::SyncFolder(true)));
+    assert!(r.until(5.0, |m| matches!(m.sync, SyncView::InSync { .. })), "{:?}", r.model.sync);
+    r.intent(UiIntent::Pref(PrefPick::SyncFolder(false)));
+    assert!(r.until(5.0, |m| m.sync == SyncView::Off));
 }

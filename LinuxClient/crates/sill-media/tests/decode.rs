@@ -29,7 +29,7 @@ fn check_picture(f: &VideoFrame) {
     assert_eq!((f.width, f.height), (1280, 720));
     assert_eq!(f.y.len(), 1280 * 720);
     assert_eq!(f.uv.len(), 640 * 360 * 2);
-    assert_eq!(f.color, ColorInfo { matrix: Matrix::Bt709, full_range: false });
+    assert_eq!(f.color, ColorInfo { matrix: Matrix::Bt709, full_range: false, transfer: Transfer::Sdr });
     // testsrc is not black, not flat.
     let min = f.y.iter().min().unwrap();
     let max = f.y.iter().max().unwrap();
@@ -131,4 +131,23 @@ fn hvcc_extradata_is_accepted_by_ffmpeg_with_length_prefixed_packets() {
     let mut f = ff::frame::Video::empty();
     dec.receive_frame(&mut f).unwrap();
     assert_eq!((f.width(), f.height()), (1280, 720));
+}
+
+#[test]
+fn ten_bit_hdr_decodes_with_its_curve() {
+    let c = sill_media::clip::embedded_pq();
+    for pref in [DecoderPref::Software, DecoderPref::Vaapi] {
+        let Ok(mut d) = Decoder::new(pref) else {
+            eprintln!("SKIP {pref:?}");
+            continue;
+        };
+        d.set_parameter_sets(&c.params);
+        let f = c.frames.iter().enumerate().filter_map(|(i, f)| d.decode(&f.payload, i as f64 / 30.0, f.keyframe).frame).last().expect("a picture");
+        assert_eq!((f.width, f.height, f.deep), (320, 192, true));
+        assert_eq!(f.color, ColorInfo { matrix: Matrix::Bt2020, full_range: false, transfer: Transfer::Pq });
+        assert_eq!((f.y.len(), f.uv.len()), (f.y_stride() * 192, f.uv_stride() * 96));
+        let at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) >> 6;
+        let (white, bright, cb) = (at(&f.y, 96 * 320 + 40), at(&f.y, 96 * 320 + 280), at(&f.uv, 48 * 320 + 40));
+        assert!(white.abs_diff(509) <= 3 && bright.abs_diff(723) <= 3 && cb.abs_diff(512) <= 3, "{pref:?}: {white} {bright} {cb}");
+    }
 }

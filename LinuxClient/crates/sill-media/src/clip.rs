@@ -63,6 +63,11 @@ pub fn embedded_720p() -> Clip {
     parse_annex_b(CLIP_720P).expect("embedded clip parses")
 }
 
+/// 320x192, 4 frames of HDR (PQ, BT.2020, 10 bits): the left half ordinary white (100 nits), the right half 1000 nits.
+pub fn embedded_pq() -> Clip {
+    parse_annex_b(include_bytes!("../tests/fixtures/pq_320x192.hevc")).expect("embedded clip parses")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

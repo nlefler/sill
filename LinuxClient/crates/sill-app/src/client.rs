@@ -3,6 +3,7 @@
 use crate::control::{self, Control};
 use crate::pipeline::{self, DecoderInfo, FrameSlot};
 use crate::seam::{AppCommand, UiSink};
+use crate::sharing::Devices;
 use sill_discovery::{connect_by_address, connect_saved, ConnectOutcome, DialConfig};
 use sill_media::{clip, DecoderPref, StatsCollector};
 use sill_mockhost::{MockConfig, MockHost, MockVideo};
@@ -40,7 +41,7 @@ const DEVICE: &str = "Linux PC";
 /// `name`: this computer's own. A pin is always a saved Mac's (or the mock's), so a pinned session is a proven one.
 pub fn connect_options(identity: Identity, name: &str, pin: PinMode, config: SessionConfig) -> ConnectOptions {
     let proven = matches!(pin, PinMode::Pinned(_));
-    ConnectOptions { identity, pin, device: DEVICE.into(), name: Some(name.into()), proven, desktop_start: false, app_version: env!("CARGO_PKG_VERSION").into(), build: "1".into(), config }
+    ConnectOptions { identity, pin, device: DEVICE.into(), name: Some(name.into()), proven, desktop_start: false, hdr: crate::hdr::shows(), app_version: env!("CARGO_PKG_VERSION").into(), build: "1".into(), config }
 }
 
 fn options(identity: Identity, pin: PinMode) -> ConnectOptions {
@@ -136,17 +137,17 @@ pub struct Client {
 
 /// Spawn the decode thread and the control task for `session`.
 pub fn start(rt: &tokio::runtime::Handle, session: Session, pref: DecoderPref, ui: UiSink, remote: bool) -> Client {
-    start_with(rt, Some(session), None, pref, ui, remote)
+    start_with(rt, Some(session), None, pref, ui, remote, Devices::none())
 }
 
-/// As [`start`], with no session yet (the Mac list shows) and/or a [`control::Link`] to dial, pair, browse and reconnect with.
-pub fn start_with(rt: &tokio::runtime::Handle, session: Option<Session>, link: Option<control::Link>, pref: DecoderPref, ui: UiSink, remote: bool) -> Client {
+/// As [`start`], with no session yet (the Mac list shows) and/or a [`control::Link`] to dial, pair, browse and reconnect with. `devices`: the sound card, microphone and camera; `start` has none.
+pub fn start_with(rt: &tokio::runtime::Handle, session: Option<Session>, link: Option<control::Link>, pref: DecoderPref, ui: UiSink, remote: bool, devices: Devices) -> Client {
     let clock = Instant::now();
     let stats = Arc::new(Mutex::new(StatsCollector::new()));
     let (note_tx, note_rx) = unbounded_channel();
     let dt = pipeline::spawn(pref, stats.clone(), clock, note_tx, ui.clone());
     let (cmd_tx, cmd_rx) = unbounded_channel();
-    rt.spawn(control::run(Control { session, cmds: cmd_rx, notes: note_rx, decode: dt.tx.clone(), stats: stats.clone(), ui, clock, remote, link, clipboard: crate::clipboard::system() }));
+    rt.spawn(control::run(Control { session, cmds: cmd_rx, notes: note_rx, decode: dt.tx.clone(), stats: stats.clone(), ui, clock, remote, link, clipboard: crate::clipboard::system(), devices }));
     Client { cmds: cmd_tx, slot: dt.slot, info: dt.info, stats, clock, _decode: dt.handle }
 }
 
@@ -166,6 +167,7 @@ pub fn real_link(current: Option<String>) -> Result<control::Link, String> {
         current,
         prefs: Prefs::default_path(),
         files: crate::files::default_folder(),
+        sync_folder: crate::files::sync_folder(),
         recordings: crate::record::default_folder(),
     })
 }

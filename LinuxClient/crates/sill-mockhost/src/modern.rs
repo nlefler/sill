@@ -16,6 +16,9 @@ pub struct Mac {
     pads: Vec<i64>,
     /// The device's Get Files, until it takes what was offered for it.
     picked: Option<u32>,
+    /// The Connection Test's padding from the device.
+    padding: Burst,
+    clock: std::time::Instant,
 }
 
 /// What Get Files gives: one small text file.
@@ -60,21 +63,30 @@ impl Mac {
             device_takes: Some(1),
             mac_battery: Some(MacBattery { percent: Some(57), charging: Some(true), low_power: None }),
             gamepads: Some(1),
+            microphone: Some(1),
+            camera: Some(1),
+            native_touch: Some(1),
+            sync: Some(2),
+            connection_test: Some(1),
             ..Default::default()
         };
         let settings = HostSettingsState {
             settings: StreamSettings {
                 max_fps: 60, bitrate: 15_000_000, capture_scale: 2.0,
                 virtual_desktop: Some(true), virtual_desktop_apps: Some(true), fill_picture: Some(false),
+                send_audio: Some(false), hdr: Some("off".into()),
                 ..Default::default()
             },
             software_encoder: true,
+            microphone: Some(MicrophoneState { state: "idle".into(), ..Default::default() }),
+            camera: Some(CameraState { state: "idle".into(), ..Default::default() }),
+            hdr: Some(HdrState { choices: Some(vec!["off".into(), "pq".into()]), ..Default::default() }),
             session_paired: Some(true),
             frame_rates: Some(vec![30, 60, 120]),
             virtual_desktop_state: Some(VirtualDesktopState { available: true, note: None, shown: true, size: Some("1280x800@2".into()), hz: Some(60) }),
             ..Default::default()
         };
-        Mac { list, settings, taking: BTreeMap::new(), names: BTreeMap::new(), pads: vec![], picked: None }
+        Mac { list, settings, taking: BTreeMap::new(), names: BTreeMap::new(), pads: vec![], picked: None, padding: Burst::default(), clock: std::time::Instant::now() }
     }
 
     fn listed(&self) -> Message {
@@ -101,7 +113,7 @@ impl Mac {
                 self.list.active = StreamSource::Desktop;
                 vec![self.listed()]
             }
-            Kind::HostSettings => self.change(&m.payload),
+            Kind::ChangeSettings => self.change(&m.payload),
             Kind::MacStats => match decode_json::<StatsAsk>(&m.payload) {
                 Some(StatsAsk { stop: Some(true) }) | None => vec![],
                 Some(_) => vec![msg(Kind::MacStats, &MacStats {
@@ -125,6 +137,39 @@ impl Mac {
                 bytes.extend_from_slice(&c.bytes);
                 vec![msg(Kind::FileTransfer, &FileTransfer::ack(*transfer, c.id, bytes.len() as u64))]
             }
+            Kind::ConnectionTest => self.test(&m.payload),
+            Kind::Touches => match decode_json::<TouchFrame>(&m.payload).and_then(|t| t.on) {
+                Some(on) => {
+                    self.list.native_touch = Some(1 + on as i64);
+                    vec![self.listed()]
+                }
+                None => vec![],
+            },
+            // An app here listens as soon as a microphone is offered, and stops when it goes; the same for the camera.
+            Kind::Microphone => {
+                let state = match MicrophoneMessage::decode(&m.payload) {
+                    Some(MicrophoneMessage::Format(f)) if f.codec.is_none() => "inUse",
+                    Some(MicrophoneMessage::End) => "idle",
+                    _ => return vec![],
+                };
+                self.settings.microphone = Some(MicrophoneState { state: state.into(), ..Default::default() });
+                vec![msg(Kind::HostSettings, &self.settings)]
+            }
+            Kind::Camera => {
+                let Some(CameraMessage::Format(f)) = CameraMessage::decode(&m.payload) else { return vec![] };
+                if f.codec.is_some() {
+                    return vec![];
+                }
+                let on = f.stop != Some(true);
+                let new = CameraState { state: if on { "inUse" } else { "idle" }.into(), app: on.then(|| "FaceTime".into()), ..Default::default() };
+                if self.settings.camera.as_ref() == Some(&new) {
+                    return vec![];
+                }
+                self.settings.camera = Some(new);
+                let demand = CameraDemand { width: Some(640), height: Some(360), fps: Some(30), ..Default::default() };
+                let ask = CameraMessage::Demand(demand).message(0.0, false);
+                ask.into_iter().chain([msg(Kind::HostSettings, &self.settings)]).collect()
+            }
             Kind::Gamepad => match PadList::decode(&m.payload) {
                 Some(l) => {
                     self.pads = l.pads.unwrap_or_default().iter().filter_map(|p| p.slot).collect();
@@ -133,6 +178,44 @@ impl Mac {
                 }
                 None => vec![],
             },
+            _ => vec![],
+        }
+    }
+
+    /// A test of a quick Mac on a cable, its picture a second long.
+    fn test(&mut self, payload: &[u8]) -> Vec<Message> {
+        let ask = match TestMessage::decode(payload) {
+            Some(TestMessage::Ask(a)) => a,
+            Some(TestMessage::Padding(n)) => {
+                self.padding.came(n, self.clock.elapsed().as_secs_f64());
+                return vec![];
+            }
+            _ => return vec![],
+        };
+        let step = ask.step.clone().unwrap_or_default();
+        let answer = TestAnswer { test: ask.test, to: ask.step, ..Default::default() };
+        let say = |a: TestAnswer| TestMessage::Answer(a).message().unwrap();
+        let picture = Picture { width: Some(1280), height: Some(720), fps: Some(60), mbps: Some(15), bitrate: Some(15_000_000), ..Default::default() };
+        match step.as_str() {
+            "start" => {
+                let mac = Side { link: Some("ethernet".into()), speed: Some(1000), firewall: Some("off".into()), online: Some(true), ..Default::default() };
+                vec![say(TestAnswer { mac: Some(mac), picture: Some(picture), ..answer })]
+            }
+            "down" => {
+                let mut body = vec![0u8; TEST_PIECE - HEADER_LENGTH];
+                body[0] = 3;
+                let piece = Message::new(Kind::ConnectionTest, 0.0, false, body);
+                let mut out = vec![piece; 400];
+                out.push(say(TestAnswer { resent: Some(0.0), ..answer }));
+                out
+            }
+            "up" => vec![say(answer)],
+            "upEnd" => vec![say(TestAnswer { mbps: std::mem::take(&mut self.padding).mbps(), ..answer })],
+            // Its second answer waits for the picture's end at the device.
+            "picture" => {
+                let done = Picture { sent: Some(60.0), encoded: Some(60.0), ..picture };
+                vec![say(TestAnswer { seconds: Some(1.2), ..answer.clone() }), say(TestAnswer { picture: Some(done), ..answer })]
+            }
             _ => vec![],
         }
     }
@@ -158,12 +241,22 @@ impl Mac {
         if c.fill_picture.is_some() {
             s.fill_picture = c.fill_picture;
         }
+        if c.send_audio.is_some() {
+            s.send_audio = c.send_audio;
+        }
+        if c.hdr.is_some() {
+            s.hdr = c.hdr;
+        }
         let mut answer = self.settings.clone();
         answer.answering = c.token;
         vec![msg(Kind::HostSettings, &answer)]
     }
 
     fn file_message(&mut self, t: FileTransfer) -> Vec<Message> {
+        // Its own Sill Folder holds the same as every device's.
+        if t.op == "syncList" {
+            return vec![msg(Kind::FileTransfer, &FileTransfer { op: "syncPlan".into(), steps: Some(vec![]), ..Default::default() })];
+        }
         let Some(id) = t.transfer else { return vec![] };
         let send = |t: FileTransfer| msg(Kind::FileTransfer, &t);
         match t.op.as_str() {
@@ -191,7 +284,7 @@ impl Mac {
                 self.picked = Some(id);
                 vec![
                 send(FileTransfer { op: "picking".into(), transfer: Some(id), ..Default::default() }),
-                send(FileTransfer { asked: Some(true), ..FileTransfer::offer(id, vec![OfferedFile { id: 77, name: GIVEN_NAME.into(), size: GIVEN.len() as u64, kind: None }], None) }),
+                send(FileTransfer { asked: Some(true), ..FileTransfer::offer(id, vec![OfferedFile { id: 77, name: GIVEN_NAME.into(), size: GIVEN.len() as u64, ..Default::default() }], None) }),
                 ]
             }
             "answer" if t.accept == Some(true) && self.picked.take_if(|p| *p == id).is_some() => vec![

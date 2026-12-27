@@ -7,8 +7,11 @@
 //! optional, a kind this build does not know is skipped and never fatal, unknown JSON keys are
 //! ignored, and every size cap is held in both directions.
 
+mod audio;
 mod blobs;
+mod camera;
 mod clipboard;
+mod conntest;
 mod gesture;
 mod menu;
 mod compat;
@@ -21,10 +24,14 @@ mod pointer;
 mod remote;
 mod settings;
 mod switcher;
+mod touch;
 mod viewport;
 
+pub use audio::*;
 pub use blobs::*;
+pub use camera::*;
 pub use clipboard::*;
+pub use conntest::*;
 pub use gesture::*;
 pub use menu::*;
 pub use compat::*;
@@ -37,6 +44,7 @@ pub use pointer::*;
 pub use remote::*;
 pub use settings::*;
 pub use switcher::*;
+pub use touch::*;
 pub use viewport::*;
 
 use serde::{de::DeserializeOwned, Serialize};

@@ -133,20 +133,32 @@ pub enum Matrix {
     Bt2020,
 }
 
+/// The curve the picture's light is coded in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transfer {
+    #[default]
+    Sdr,
+    /// HDR: white at 100 nits, primaries of BT.2020.
+    Pq,
+    /// Only a test build of the Mac's ever sent it.
+    Hlg,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorInfo {
     pub matrix: Matrix,
     pub full_range: bool,
+    pub transfer: Transfer,
 }
 
 impl Default for ColorInfo {
     /// BT.709, limited range: what the stream is assumed to be when it says nothing.
     fn default() -> Self {
-        ColorInfo { matrix: Matrix::Bt709, full_range: false }
+        ColorInfo { matrix: Matrix::Bt709, full_range: false, transfer: Transfer::Sdr }
     }
 }
 
-/// One decoded picture, NV12, planes tightly packed: `y` is `width` x `height`, `uv` is interleaved
+/// One decoded picture, NV12 (or P010, see `deep`), planes tightly packed: `y` is `width` x `height`, `uv` is interleaved
 /// Cb/Cr, `(width+1)/2` pairs by `(height+1)/2` rows.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
@@ -154,6 +166,8 @@ pub struct VideoFrame {
     pub height: u32,
     pub y: Vec<u8>,
     pub uv: Vec<u8>,
+    /// Ten bits a sample, as P010: two bytes each, little-endian, the value in the high bits.
+    pub deep: bool,
     /// The host's timestamp (seconds, its wall clock) of this picture.
     pub timestamp: f64,
     pub color: ColorInfo,
@@ -163,10 +177,10 @@ pub struct VideoFrame {
 
 impl VideoFrame {
     pub fn y_stride(&self) -> usize {
-        self.width as usize
+        self.width as usize * (1 + self.deep as usize)
     }
     pub fn uv_stride(&self) -> usize {
-        2 * self.width.div_ceil(2) as usize
+        2 * self.width.div_ceil(2) as usize * (1 + self.deep as usize)
     }
 }
 
@@ -533,7 +547,7 @@ impl Decoder {
         loop {
             match ctx.receive_frame(&mut f) {
                 Ok(()) if self.discard && { self.discarded += 1; !self.discarded.is_multiple_of(30) } => {
-                    newest = Some(VideoFrame { width: 0, height: 0, y: vec![], uv: vec![], timestamp, color: ColorInfo::default(), prime: None })
+                    newest = Some(VideoFrame { width: 0, height: 0, y: vec![], uv: vec![], deep: false, timestamp, color: ColorInfo::default(), prime: None })
                 }
                 Ok(()) => {
                     let prime = export.then(|| (live.try_acquire(zerocopy::MAX_LIVE_PICTURES), &mut prime_error));
@@ -563,13 +577,26 @@ impl Decoder {
 
 fn color_of(f: &ff::frame::Video) -> ColorInfo {
     use sys::AVColorSpace::*;
-    let (space, range) = unsafe { ((*f.as_ptr()).colorspace, (*f.as_ptr()).color_range) };
+    let (space, range, trc) = unsafe { ((*f.as_ptr()).colorspace, (*f.as_ptr()).color_range, (*f.as_ptr()).color_trc) };
     let matrix = match space {
         AVCOL_SPC_BT470BG | AVCOL_SPC_SMPTE170M | AVCOL_SPC_SMPTE240M => Matrix::Bt601,
         AVCOL_SPC_BT2020_NCL | AVCOL_SPC_BT2020_CL => Matrix::Bt2020,
         _ => Matrix::Bt709,
     };
-    ColorInfo { matrix, full_range: range == sys::AVColorRange::AVCOL_RANGE_JPEG }
+    let transfer = match trc {
+        sys::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => Transfer::Pq,
+        sys::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => Transfer::Hlg,
+        _ => Transfer::Sdr,
+    };
+    ColorInfo { matrix, full_range: range == sys::AVColorRange::AVCOL_RANGE_JPEG, transfer }
+}
+
+/// What a hardware picture's surface holds.
+fn sw_format(f: &ff::frame::Video) -> sys::AVPixelFormat {
+    unsafe {
+        let hw = (*f.as_ptr()).hw_frames_ctx;
+        if hw.is_null() { sys::AVPixelFormat::AV_PIX_FMT_NV12 } else { (*((*hw).data as *const sys::AVHWFramesContext)).sw_format }
+    }
 }
 
 /// `prime`: export as a dmabuf instead of reading back; the guard (None: too many pictures alive, so `Ok(None)`)
@@ -582,14 +609,15 @@ fn extract(f: &ff::frame::Video, fallback_ts: f64, prime: Option<(Option<LiveGua
             let Some(guard) = guard else { return Ok(None) };
             match map_prime(f, guard) {
                 Ok(p) => {
-                    return Ok(Some(VideoFrame { width: f.width(), height: f.height(), y: vec![], uv: vec![], timestamp: ts, color, prime: Some(Arc::new(p)) }));
+                    return Ok(Some(VideoFrame { width: f.width(), height: f.height(), y: vec![], uv: vec![], deep: sw_format(f) == sys::AVPixelFormat::AV_PIX_FMT_P010LE, timestamp: ts, color, prime: Some(Arc::new(p)) }));
                 }
                 Err(e) => *err = Some(e),
             }
         }
         let mut sw = ff::frame::Video::empty();
         unsafe {
-            (*sw.as_mut_ptr()).format = sys::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+            let deep = sw_format(f) == sys::AVPixelFormat::AV_PIX_FMT_P010LE;
+            (*sw.as_mut_ptr()).format = if deep { sys::AVPixelFormat::AV_PIX_FMT_P010LE } else { sys::AVPixelFormat::AV_PIX_FMT_NV12 } as i32;
             let r = sys::av_hwframe_transfer_data(sw.as_mut_ptr(), f.as_ptr(), 0);
             if r < 0 {
                 return Err(ff::Error::from(r).into());
@@ -606,17 +634,19 @@ fn copy_planes(f: &ff::frame::Video, timestamp: f64, color: ColorInfo) -> Result
         return Err(DecoderError::Ffmpeg("empty frame".into()));
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let mut y = Vec::with_capacity(w * h);
+    let deep = matches!(f.format(), ff::format::Pixel::P010LE | ff::format::Pixel::YUV420P10LE);
+    let b = 1 + deep as usize;
+    let mut y = Vec::with_capacity(w * h * b);
     let ys = f.stride(0);
     for row in 0..h {
-        y.extend_from_slice(&f.data(0)[row * ys..row * ys + w]);
+        y.extend_from_slice(&f.data(0)[row * ys..row * ys + w * b]);
     }
-    let mut uv = Vec::with_capacity(cw * ch * 2);
+    let mut uv = Vec::with_capacity(cw * ch * 2 * b);
     match f.format() {
-        ff::format::Pixel::NV12 => {
+        ff::format::Pixel::NV12 | ff::format::Pixel::P010LE => {
             let s = f.stride(1);
             for row in 0..ch {
-                uv.extend_from_slice(&f.data(1)[row * s..row * s + cw * 2]);
+                uv.extend_from_slice(&f.data(1)[row * s..row * s + cw * 2 * b]);
             }
         }
         ff::format::Pixel::YUV420P | ff::format::Pixel::YUVJ420P => {
@@ -629,9 +659,25 @@ fn copy_planes(f: &ff::frame::Video, timestamp: f64, color: ColorInfo) -> Result
                 }
             }
         }
-        other => return Err(DecoderError::Ffmpeg(format!("unsupported pixel format {other:?} (8-bit 4:2:0 only)"))),
+        // Its ten bits are the low ones: moved up, as P010 has them.
+        ff::format::Pixel::YUV420P10LE => {
+            let up = |s: &[u8]| (u16::from_le_bytes([s[0], s[1]]) << 6).to_le_bytes();
+            for s in y.as_chunks_mut::<2>().0 {
+                let v = up(&s[..]);
+                *s = v;
+            }
+            let (su, sv) = (f.stride(1), f.stride(2));
+            let (u, v) = (f.data(1), f.data(2));
+            for row in 0..ch {
+                for x in 0..cw {
+                    uv.extend_from_slice(&up(&u[row * su + 2 * x..]));
+                    uv.extend_from_slice(&up(&v[row * sv + 2 * x..]));
+                }
+            }
+        }
+        other => return Err(DecoderError::Ffmpeg(format!("unsupported pixel format {other:?} (4:2:0 of 8 or 10 bits only)"))),
     }
-    Ok(VideoFrame { width: w as u32, height: h as u32, y, uv, timestamp, color, prime: None })
+    Ok(VideoFrame { width: w as u32, height: h as u32, y, uv, deep, timestamp, color, prime: None })
 }
 
 #[cfg(test)]

@@ -7,7 +7,13 @@ use sill_media::zerocopy as zc;
 use sill_media::{clip, Decoder, DecoderPref};
 
 #[test]
-fn imported_dmabuf_draws_like_the_uploaded_picture() {
+fn imported_dmabufs_draw_like_the_uploaded_pictures() {
+    // One after the other: the zero-copy state is the process's.
+    compare(clip::embedded_720p(), (1280, 720), 40);
+    compare(clip::embedded_pq(), (320, 192), 4);
+}
+
+fn compare(c: clip::Clip, size: (u32, u32), frames: usize) {
     let gpu = match Gpu::request_with(Gpu::instance(), None, true) {
         Ok(g) => g,
         Err(e) => return eprintln!("SKIP zero-copy test: {e}"),
@@ -19,7 +25,6 @@ fn imported_dmabuf_draws_like_the_uploaded_picture() {
         return eprintln!("SKIP zero-copy test: no VAAPI");
     };
     zc::set_state(zc::State::Active);
-    let c = clip::embedded_720p();
     let mut sw = Decoder::new(DecoderPref::Software).expect("software decoder");
     hw.set_parameter_sets(&c.params);
     sw.set_parameter_sets(&c.params);
@@ -29,9 +34,8 @@ fn imported_dmabuf_draws_like_the_uploaded_picture() {
         r
     };
     let (mut r_zc, mut r_cpu) = (mk(), mk());
-    let size = (1280, 720);
     let mut compared = 0;
-    for (i, f) in c.frames.iter().enumerate().take(40) {
+    for (i, f) in c.frames.iter().enumerate().take(frames) {
         let a = hw.decode(&f.payload, i as f64 / 60.0, f.keyframe).frame.expect("vaapi frame");
         let b = sw.decode(&f.payload, i as f64 / 60.0, f.keyframe).frame.expect("software frame");
         if i == 0 && a.prime.is_none() {
@@ -45,7 +49,7 @@ fn imported_dmabuf_draws_like_the_uploaded_picture() {
         assert!(worst <= 2, "frame {i}: zero-copy and CPU upload differ by {worst}");
         compared += 1;
     }
-    assert_eq!(compared, 40);
+    assert_eq!(compared, frames);
     assert!(hw.zero_copy_active());
     assert!(hw.path_name().contains("zero-copy"), "{}", hw.path_name());
     // Everything dropped: no exported picture stays alive (the renderers hold at most the last one).

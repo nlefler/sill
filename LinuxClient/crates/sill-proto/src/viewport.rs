@@ -162,4 +162,11 @@ pub struct ClientStats {
     /// Pictures a newer one replaced before they were shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overtaken: Option<i64>,
+    /// The camera (kind 46) of the second, while it runs for the Mac.
+    #[serde(rename = "cameraFps", skip_serializing_if = "Option::is_none")]
+    pub camera_fps: Option<i64>,
+    #[serde(rename = "cameraKbps", skip_serializing_if = "Option::is_none")]
+    pub camera_kbps: Option<i64>,
+    #[serde(rename = "cameraDropped", skip_serializing_if = "Option::is_none")]
+    pub camera_dropped: Option<i64>,
 }
