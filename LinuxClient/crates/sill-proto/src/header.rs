@@ -33,8 +33,34 @@ pub enum Kind {
     FetchMenu,
     Gesture,
     Clipboard,
+    /// 34, both ways: a part of a file (files.rs).
+    FileChunk,
     Audio,
     KeyframeRequest,
+    Pen,
+    Camera,
+    /// 47: the Desktop's next stop.
+    NextDisplay,
+    Microphone,
+    /// 49, both ways: everything of a file transfer but its bytes.
+    FileTransfer,
+    CursorKind,
+    UnlockTyping,
+    /// 54: bring a window or an app to the Desktop this device shows.
+    BringToDesktop,
+    /// 55, both ways: game controllers.
+    Gamepad,
+    DictatedBreak,
+    Touches,
+    /// 58, both ways: the Mac's own figures.
+    MacStats,
+    /// 62, both ways: the Connection Test.
+    ConnectionTest,
+    /// 63, both ways: when the Mac's apps were last used or updated.
+    AppDates,
+    TextFocus,
+    /// 65: what this device takes of the stream now.
+    DeviceTakes,
     Unknown,
 }
 
@@ -72,8 +98,25 @@ impl Kind {
             27 => FetchMenu,
             28 => Gesture,
             32 => Clipboard,
+            34 => FileChunk,
             43 => Audio,
             44 => KeyframeRequest,
+            45 => Pen,
+            46 => Camera,
+            47 => NextDisplay,
+            48 => Microphone,
+            49 => FileTransfer,
+            50 => CursorKind,
+            51 => UnlockTyping,
+            54 => BringToDesktop,
+            55 => Gamepad,
+            56 => DictatedBreak,
+            57 => Touches,
+            58 => MacStats,
+            62 => ConnectionTest,
+            63 => AppDates,
+            64 => TextFocus,
+            65 => DeviceTakes,
             _ => Unknown,
         }
     }
@@ -112,8 +155,25 @@ impl Kind {
             FetchMenu => 27,
             Gesture => 28,
             Clipboard => 32,
+            FileChunk => 34,
             Audio => 43,
             KeyframeRequest => 44,
+            Pen => 45,
+            Camera => 46,
+            NextDisplay => 47,
+            Microphone => 48,
+            FileTransfer => 49,
+            CursorKind => 50,
+            UnlockTyping => 51,
+            BringToDesktop => 54,
+            Gamepad => 55,
+            DictatedBreak => 56,
+            Touches => 57,
+            MacStats => 58,
+            ConnectionTest => 62,
+            AppDates => 63,
+            TextFocus => 64,
+            DeviceTakes => 65,
             Unknown => return None,
         })
     }
@@ -128,6 +188,8 @@ pub const MAX_PAIRING_PAYLOAD: usize = 4096;
 pub const MAX_FRAME_PAYLOAD: usize = 32 << 20;
 /// Any other host → device message.
 pub const MAX_OTHER_HOST_PAYLOAD: usize = 4 << 20;
+/// A clipboard message (kind 32) that may carry an image: 8 MiB of PNG or JPEG as base64 in JSON.
+pub const MAX_CLIPBOARD_PAYLOAD: usize = 12 << 20;
 
 /// The 14 bytes: kind(1) timestamp(8, f64) is_keyframe(1) payload_length(4), big endian.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,6 +211,8 @@ impl Header {
         }
         let raw_kind = data[0];
         let timestamp = f64::from_bits(u64::from_be_bytes(data[1..9].try_into().ok()?));
+        // A time that is none (a NaN, an infinity, one past the year 5000) counts as 0: nothing downstream does sums with it.
+        let timestamp = if timestamp.is_finite() && timestamp.abs() < 1e11 { timestamp } else { 0.0 };
         let is_keyframe = data[9] == 1;
         let payload_length = u32::from_be_bytes(data[10..14].try_into().ok()?) as usize;
         Some(Header { kind: Kind::from_u8(raw_kind), raw_kind, timestamp, is_keyframe, payload_length })
@@ -199,7 +263,9 @@ impl Direction {
     pub fn cap(self, kind: Kind) -> usize {
         match self {
             Direction::HostToClient if kind == Kind::Frame => MAX_FRAME_PAYLOAD,
+            Direction::HostToClient if kind == Kind::Clipboard => MAX_CLIPBOARD_PAYLOAD,
             Direction::HostToClient => MAX_OTHER_HOST_PAYLOAD,
+            Direction::ClientToHost if kind == Kind::Clipboard => MAX_CLIPBOARD_PAYLOAD,
             Direction::ClientToHost => MAX_CLIENT_PAYLOAD,
         }
     }

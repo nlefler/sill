@@ -44,7 +44,7 @@ jobs:
             pkg-config clang libclang-dev libssl-dev \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev \
             libva-dev libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-            libvulkan-dev mesa-vulkan-drivers
+            libvulkan-dev mesa-vulkan-drivers libudev-dev
 
       - name: Rust toolchain
         run: |

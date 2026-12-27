@@ -6,9 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ring.workspace = true
 sill-proto.workspace = true
 sill-net.workspace = true
 tokio.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true

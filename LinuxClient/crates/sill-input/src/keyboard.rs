@@ -20,6 +20,11 @@ pub struct Typing {
     pub streaming: bool,
     /// The window list says `keyRepeat` >= 1: the Mac types the characters, as keys.
     pub host_repeats: bool,
+    /// The list's `keyRepeat` itself: 2 takes the ISO keyboard's extra key as a key, 3 the Japanese keyboard's
+    /// Eisu and Kana.
+    pub generation: i64,
+    /// The list says `pinch`: Ctrl and the wheel pinch, as they zoom everywhere on Linux.
+    pub pinch: bool,
 }
 
 /// Keys the text system never delivers, which go as keys whatever is held (`ForwardedKeys.keyUsages`).
@@ -33,11 +38,24 @@ fn character(usage: u16) -> bool {
     matches!(usage, 0x04..=0x28 | 0x2A..=0x2C | 0x2D..=0x31 | 0x33..=0x38)
 }
 
-fn goes_as_key(usage: u16, flags: u64, host_repeats: bool) -> bool {
+/// The key next to an ISO keyboard's Return or left Shift (non-US # and \\).
+fn iso_key(usage: u16) -> bool {
+    matches!(usage, 0x32 | 0x64)
+}
+
+fn goes_as_key(usage: u16, flags: u64, t: Typing) -> bool {
+    // Eisu and Kana mean nothing to an older Mac, whatever is held with them.
+    if matches!(usage, 0x90 | 0x91) {
+        return t.generation >= 3;
+    }
+    // An older Mac takes the ISO key only in a shortcut; with Option alone it types text.
+    if iso_key(usage) && t.generation < 2 {
+        return flags & (modifiers::CONTROL | modifiers::COMMAND) != 0;
+    }
     always_key(usage)
         || flags & (modifiers::CONTROL | modifiers::OPTION | modifiers::COMMAND) != 0
         || (matches!(usage, 0x28 | 0x2B) && flags & modifiers::SHIFT != 0)
-        || (host_repeats && character(usage))
+        || (t.host_repeats && (character(usage) || iso_key(usage)))
 }
 
 /// A letter typed with Caps Lock on carries Shift (unless it is a shortcut).
@@ -89,6 +107,10 @@ impl Keyboard {
         self.held.iter().filter(|h| h.sent).filter_map(|h| h.flag).fold(0, |a, f| a | f)
     }
 
+    pub fn control_held(&self) -> bool {
+        self.held.iter().any(|h| matches!(h.code, KeyCode::ControlLeft | KeyCode::ControlRight))
+    }
+
     /// Keys whose down went to the Mac and whose up has not (in the order they went down).
     pub fn down_on_mac(&self) -> Vec<u16> {
         self.held.iter().filter(|h| h.sent).filter_map(|h| h.usage).collect()
@@ -127,7 +149,7 @@ impl Keyboard {
         let usage = hid_usage(code);
         let flags = self.all_flags();
         match usage {
-            Some(u) if goes_as_key(u, flags, t.host_repeats) => {
+            Some(u) if goes_as_key(u, flags, t) => {
                 self.held.push(Held { code, usage, sent: true, flag: None });
                 vec![InputEvent::Key { hid_usage: u, down: true, modifiers: carried(u, flags, self.caps) }]
             }
@@ -176,8 +198,8 @@ mod tests {
     use super::*;
     use KeyCode::*;
 
-    const KEYS: Typing = Typing { streaming: true, host_repeats: true };
-    const TEXT: Typing = Typing { streaming: true, host_repeats: false };
+    const KEYS: Typing = Typing { streaming: true, host_repeats: true, generation: 1, pinch: false };
+    const TEXT: Typing = Typing { streaming: true, host_repeats: false, generation: 1, pinch: false };
     fn key(u: u16, down: bool, m: u64) -> InputEvent {
         InputEvent::Key { hid_usage: u, down, modifiers: m }
     }
@@ -303,5 +325,41 @@ mod tests {
         assert_eq!(k.press(AltRight, None, false, KEYS), vec![key(0xE6, true, modifiers::OPTION)]);
         assert_eq!(k.release(AltLeft), vec![key(0xE2, false, modifiers::OPTION)]);
         assert_eq!(k.release(AltRight), vec![key(0xE6, false, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod international_tests {
+    use super::*;
+
+    fn at(generation: i64) -> Typing {
+        Typing { streaming: true, host_repeats: generation >= 1, generation, pinch: false }
+    }
+    fn press(g: i64, with: &[KeyCode], code: KeyCode, text: Option<&str>) -> Vec<InputEvent> {
+        let mut k = Keyboard::default();
+        for m in with {
+            k.press(*m, None, false, at(g));
+        }
+        k.press(code, text, false, at(g))
+    }
+    fn is_key(e: &[InputEvent], usage: u16) -> bool {
+        matches!(e, [InputEvent::Key { hid_usage, down: true, .. }] if *hid_usage == usage)
+    }
+
+    #[test]
+    fn the_iso_key_is_a_key_to_a_mac_that_knows_it_and_text_to_an_older_one() {
+        let iso = KeyCode::IntlBackslash;
+        assert!(is_key(&press(2, &[], iso, Some("<")), 0x64));
+        assert_eq!(press(1, &[], iso, Some("<")), [InputEvent::Text("<".into())]);
+        assert_eq!(press(1, &[KeyCode::AltLeft], iso, Some("|")), [InputEvent::Text("|".into())]);
+        assert!(is_key(&press(1, &[KeyCode::ControlLeft], iso, None), 0x64), "a shortcut goes to every Mac");
+    }
+
+    #[test]
+    fn eisu_and_kana_only_from_generation_3() {
+        assert!(is_key(&press(3, &[], KeyCode::Lang1, None), 0x90));
+        assert!(is_key(&press(3, &[], KeyCode::Lang2, None), 0x91));
+        assert!(press(2, &[], KeyCode::Lang1, None).is_empty());
+        assert!(press(2, &[KeyCode::ControlLeft], KeyCode::Lang2, None).is_empty());
     }
 }

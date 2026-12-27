@@ -24,6 +24,9 @@ async fn recorded(host_repeats: bool, script: impl FnOnce(&mut InputEngine) -> V
         identity: Identity::generate_in_memory().unwrap(),
         pin: PinMode::Pinned(host.fingerprint),
         device: "test".into(),
+        name: Some("nook".into()),
+        proven: true,
+        desktop_start: false,
         app_version: "0".into(),
         build: "1".into(),
         config: SessionConfig::default(),
@@ -109,10 +112,10 @@ async fn pointer_keys_and_scroll_arrive_as_the_host_decodes_them() {
             key(4, true, 0),
             key(4, false, 0),
             InputEvent::Scroll { x: at.0, y: at.1, dx: 0.0, dy: 10.0 / 500.0 },
-            InputEvent::ScrollGesture { phase: P::Began, x: at.0, y: at.1 },
+            InputEvent::ScrollGesture { phase: P::Began, x: at.0, y: at.1, reversed: None },
             InputEvent::Scroll { x: at.0, y: at.1, dx: 0.0, dy: 4.0 / 500.0 },
             InputEvent::Scroll { x: at.0, y: at.1, dx: 0.0, dy: 4.0 / 500.0 },
-            InputEvent::ScrollGesture { phase: P::Ended, x: at.0, y: at.1 },
+            InputEvent::ScrollGesture { phase: P::Ended, x: at.0, y: at.1, reversed: None },
         ]
     );
 }
@@ -139,7 +142,7 @@ async fn focus_loss_lets_go_of_keys_buttons_and_an_open_scroll() {
     // The exact release order: keys (last first), buttons, then the scroll gesture's end.
     assert_eq!(
         got[got.len() - 4..],
-        [key(80, false, ctl), key(0xE0, false, 0), ptr(A::LeftUp, cx, cy), InputEvent::ScrollGesture { phase: P::Ended, x: cx, y: cy }]
+        [key(80, false, ctl), key(0xE0, false, 0), ptr(A::LeftUp, cx, cy), InputEvent::ScrollGesture { phase: P::Ended, x: cx, y: cy, reversed: None }]
     );
     assert_eq!(got.len(), 10, "{got:?}");
     assert!(!got.iter().any(|e| matches!(e, InputEvent::Key { hid_usage: 5, .. })), "no key while unfocused");

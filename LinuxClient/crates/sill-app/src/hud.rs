@@ -10,7 +10,7 @@ pub fn render_text(lines: &[String], scale: u32) -> (u32, u32, Vec<u8>) {
     let w = cols * 8 * scale + 2 * pad;
     let h = lines.len().max(1) as u32 * 9 * scale + 2 * pad;
     let mut img = vec![0u8; (w * h * 4) as usize];
-    for px in img.chunks_exact_mut(4) {
+    for px in img.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 0, 170]);
     }
     for (row, line) in lines.iter().enumerate() {
@@ -45,7 +45,7 @@ mod tests {
         let (w, h, img) = render_text(&["fps 60".into(), "x".into()], 2);
         assert_eq!((w, h), (6 * 8 * 2 + 16, 2 * 9 * 2 + 16));
         assert_eq!(img.len(), (w * h * 4) as usize);
-        assert!(img.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+        assert!(img.as_chunks::<4>().0.contains(&[255, 255, 255, 255]));
         assert_eq!(&img[..4], &[0, 0, 0, 170]);
     }
 

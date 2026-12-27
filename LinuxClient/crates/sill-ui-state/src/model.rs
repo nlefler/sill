@@ -2,6 +2,7 @@
 //! the window sends back. Both are plain data (no egui, no wgpu).
 
 use crate::locked::Shade;
+use crate::prefs::{PrefPick, Prefs};
 use crate::switcher::Image;
 use sill_proto::{StreamSettings, StreamSource};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ pub struct WindowEntry {
     pub height: i64,
     pub thumb: Option<Arc<Image>>,
     pub icon: Option<Arc<Image>>,
+    pub full_screen: bool,
+    pub minimized: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +38,10 @@ pub struct AppEntry {
     pub name: String,
     pub bundle_id: String,
     pub icon: Option<Arc<Image>>,
+    pub favorite: bool,
+    /// How many of its windows are open, and how many of those are minimized.
+    pub windows: usize,
+    pub minimized: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +62,13 @@ pub struct SettingsView {
     pub software_encoder: bool,
     /// "1512 x 982, 60 fps, 15 Mbps" while something runs.
     pub running: Option<String>,
+    /// The frame rates this Mac takes.
+    pub frame_rates: Vec<i64>,
+    pub virtual_desktop: Option<sill_proto::VirtualDesktopState>,
+    /// The Mac says this device is not paired: what only a paired one may change is dimmed.
+    pub unpaired: bool,
+    /// How the picture gets here, as the Mac sees it.
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +86,8 @@ pub struct MacRow {
     pub listed: bool,
     pub dialable: bool,
     pub needs_pairing: bool,
+    /// The Mac's version of Sill, from its listing.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,11 +123,40 @@ pub struct Model {
     pub menus: Option<crate::menus::MenuView>,
     /// The Mac takes trackpad gestures (kind 28).
     pub gestures: bool,
+    /// The Desktop button.
+    pub desktop: crate::desktop::DesktopButton,
+    /// "57 % \u{b7} Charging".
+    pub battery: Option<String>,
+    /// A line over the picture: what it shows is not the Mac's screen, or a password field may be missing.
+    pub picture_line: Option<&'static str>,
+    /// This computer's own switches.
+    pub prefs: Prefs,
+    /// What the Mac at the other end takes, for the switches that need it.
+    pub offers: Offers,
+    /// The Mac's side of the stats, while they are asked for.
+    pub mac_stats: Option<sill_proto::MacStats>,
+    pub files: crate::files::FilesView,
+    pub pads_note: String,
+    /// A recording runs, since this many seconds.
+    pub recording: Option<f64>,
+    /// The clipboard, files and controllers need the pairing this session lacks.
+    pub proven: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offers {
+    pub desktop_pick: bool,
+    pub desktop_start: bool,
+    pub app_dates: bool,
+    pub stats: bool,
+    pub special_keys: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipboardView {
     pub offered: bool,
+    pub offers_images: bool,
+    pub images: bool,
     pub on: bool,
 }
 
@@ -133,6 +178,16 @@ impl Default for Model {
             clipboard: ClipboardView::default(),
             menus: None,
             gestures: false,
+            desktop: Default::default(),
+            battery: None,
+            picture_line: None,
+            prefs: Prefs::default(),
+            offers: Offers::default(),
+            mac_stats: None,
+            files: Default::default(),
+            pads_note: String::new(),
+            recording: None,
+            proven: false,
         }
     }
 }
@@ -160,6 +215,8 @@ pub enum SettingPick {
     Scale(f64),
     PrioritizeSpeed(bool),
     VirtualDisplay(bool),
+    VirtualDesktop(bool),
+    FillPicture(bool),
 }
 
 /// What the window asks for. Connection intents are the hub's; the rest the controller's.
@@ -183,8 +240,29 @@ pub enum UiIntent {
     /// Leave the session and show the Mac list.
     Disconnect,
     DismissPairing,
-    /// The clipboard switch in Settings.
-    SetClipboard(bool),
+    /// One of this computer's own switches.
+    Pref(PrefPick),
+    /// The Desktop button: the next display, or the Desktop.
+    Desktop,
+    /// The Apps list opened or closed (dates are asked for only while it is open).
+    AppsOpen(bool),
+    /// The stats panel opened or closed.
+    ShowStats(bool),
+    /// The window is hidden: the Mac need not send its picture.
+    Hidden(bool),
+    /// One press of a function row key ([`sill_proto::special_keys`]).
+    SpecialKey(&'static str),
+    /// Files to the Mac.
+    SendFiles(Vec<std::path::PathBuf>),
+    /// Choose files here, with the desktop's own dialog, and send them.
+    ChooseFiles,
+    /// Choose files on the Mac.
+    GetFiles,
+    /// Take the files the Mac offers, or not.
+    AnswerFiles(bool),
+    CancelFiles,
+    /// Start or stop recording the stream to a file.
+    Record(bool),
     /// A Mac menu opened: fetch its items (id and the title shown).
     OpenMenu { id: String, title: String },
     /// A Mac menu leaf chosen.

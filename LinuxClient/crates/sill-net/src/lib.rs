@@ -20,5 +20,5 @@ pub use identity::{Fingerprint, Identity};
 pub use macinfo::MacInfoCheck;
 pub use pairing::{PairError, PairLink, PairOptions};
 pub use saved::{SavedMac, SavedMacs, Standing};
-pub use session::{connect, CloseReason, Command, ConnectOptions, Event, Session, SessionConfig, SessionHandle};
+pub use session::{connect, CloseReason, Command, ConnectOptions, Event, Session, SessionConfig, SessionHandle, StatsExtra};
 pub use tls::{Alpn, PinMode};

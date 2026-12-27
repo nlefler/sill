@@ -6,12 +6,14 @@ pub mod clip;
 pub mod cursor;
 pub mod decoder;
 pub mod nal;
+pub mod record;
 pub mod recovery;
 pub mod stats;
 pub mod viewport;
 pub mod zerocopy;
 
 pub use decoder::{ColorInfo, DecodeResult, Decoder, DecoderKind, DecoderPref, Matrix, PrimeFrame, VideoFrame};
+pub use record::Recorder;
 pub use recovery::{Decision, KeyframeRecovery};
 pub use stats::{Snapshot, StatsCollector};
 pub use viewport::{Panel, ViewportSender};

@@ -184,9 +184,9 @@ mod tests {
     fn list(active: StreamSource, windows: &[u32]) -> WindowList {
         WindowList {
             mac_name: "M".into(),
-            windows: windows.iter().map(|&id| WindowInfo { id, title: "t".into(), app_name: "a".into(), bundle_id: "b".into(), width: 1, height: 1 }).collect(),
+            windows: windows.iter().map(|&id| WindowInfo { id, title: "t".into(), app_name: "a".into(), bundle_id: "b".into(), width: 1, height: 1, ..Default::default() }).collect(),
             active,
-            launch_id: None, host_version: None, protocol: None, gestures: None, clipboard: None, key_repeat: None, locked: None, off_console: None,
+            ..Default::default()
         }
     }
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The settings the Mac's menu shows (kinds 16 and 17; HostSettings.swift).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamSettings {
     #[serde(rename = "maxFPS")]
     pub max_fps: i64,
@@ -17,6 +17,12 @@ pub struct StreamSettings {
     pub direct_wireless: Option<bool>,
     #[serde(rename = "sendAudio", default, skip_serializing_if = "Option::is_none")]
     pub send_audio: Option<bool>,
+    #[serde(rename = "virtualDesktop", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop: Option<bool>,
+    #[serde(rename = "virtualDesktopApps", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop_apps: Option<bool>,
+    #[serde(rename = "fillPicture", default, skip_serializing_if = "Option::is_none")]
+    pub fill_picture: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,7 +67,7 @@ pub struct LinkReport {
 }
 
 /// Kind 16, host → device.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostSettingsState {
     pub settings: StreamSettings,
     pub persistent: bool,
@@ -85,6 +91,14 @@ pub struct HostSettingsState {
     /// False for an unpaired session at an open door (Direct Wireless is then refused).
     #[serde(rename = "sessionPaired", default, skip_serializing_if = "Option::is_none")]
     pub session_paired: Option<bool>,
+    #[serde(rename = "virtualDesktopState", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop_state: Option<VirtualDesktopState>,
+    /// The frame rates this Mac takes; none from a Mac that takes 60 and 120.
+    #[serde(rename = "frameRates", default, skip_serializing_if = "Option::is_none")]
+    pub frame_rates: Option<Vec<i64>>,
+    /// How the picture reaches this device: "cable", "ethernet", "wifi", "direct".
+    #[serde(rename = "cameInOn", default, skip_serializing_if = "Option::is_none")]
+    pub came_in_on: Option<String>,
 }
 
 /// Kind 17, device → host: only the fields one control changed, absolute values, a token that
@@ -107,6 +121,12 @@ pub struct HostSettingsChange {
     pub direct_wireless: Option<bool>,
     #[serde(rename = "sendAudio", default, skip_serializing_if = "Option::is_none")]
     pub send_audio: Option<bool>,
+    #[serde(rename = "virtualDesktop", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop: Option<bool>,
+    #[serde(rename = "virtualDesktopApps", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_desktop_apps: Option<bool>,
+    #[serde(rename = "fillPicture", default, skip_serializing_if = "Option::is_none")]
+    pub fill_picture: Option<bool>,
 }
 
 /// The quality presets, bits per second per 60 fps (`QualityPreset`).
@@ -119,3 +139,28 @@ pub const QUALITY_PRESETS: [(&str, i64); 7] = [
     ("Ultra", 80_000_000),
     ("Extreme", 150_000_000),
 ];
+
+/// `HostSettingsState.virtualDesktopState`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDesktopState {
+    pub available: bool,
+    /// Why it is not, in the Mac's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub shown: bool,
+    /// "1218x800@2".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hz: Option<i64>,
+}
+
+impl VirtualDesktopState {
+    /// The size in points, from "WxH@S"; `None` for any other form.
+    pub fn points(&self) -> Option<(i64, i64)> {
+        let (w, rest) = self.size.as_deref()?.split_once('x')?;
+        let h = rest.split_once('@').map_or(rest, |p| p.0);
+        let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+        ((1..=32768).contains(&w) && (1..=32768).contains(&h)).then_some((w, h))
+    }
+}

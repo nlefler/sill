@@ -10,6 +10,10 @@ use std::net::IpAddr;
 /// The Bonjour TXT keys.
 pub const TXT_TAG: &str = "r";
 pub const TXT_DOOR: &str = "p";
+/// The Mac's version of Sill, "0.7.1" or a nightly's "0.7.1 (1712)".
+pub const TXT_VERSION: &str = "v";
+/// Where the Mac's own Ethernet answers, sealed for its paired devices.
+pub const TXT_ETHERNET: &str = "e";
 
 /// `HomeDoorTXT.Door`: how a Mac's home door speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +71,45 @@ pub struct Row {
     /// TXT `r`, if the record carries one.
     pub tag: Option<String>,
     pub door: HomeDoor,
+    /// TXT `v`, as [`shown_version`] lets it through.
+    pub version: Option<String>,
+    /// TXT `e`, sealed.
+    pub ethernet: Option<String>,
+}
+
+/// `VersionTXT.shown`: anyone can make a record up, so only a value in exactly a version's form is shown.
+pub fn shown_version(raw: &str) -> Option<String> {
+    let digits = |s: &str, most: usize| (1..=most).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let version = |s: &str| {
+        let parts: Vec<&str> = s.split('.').collect();
+        (2..=4).contains(&parts.len()) && parts.iter().all(|p| digits(p, 4))
+    };
+    let ok = match raw.split_once(' ') {
+        None => version(raw),
+        Some((v, b)) => version(v) && b.strip_prefix('(').and_then(|b| b.strip_suffix(')')).is_some_and(|b| digits(b, 9)),
+    };
+    ok.then(|| raw.to_string())
+}
+
+/// `EthernetTXT.open`: the address and port sealed with the Mac's recognition key under the record's own tag; `None`
+/// for anything else (none, a stranger's, another record's). The link-local address after it is not used here.
+pub fn open_ethernet(value: &str, recognition_key: &[u8; 32], tag: &str) -> Option<(IpAddr, u16)> {
+    use ring::aead;
+    if value.len() > 64 {
+        return None;
+    }
+    let nonce = aead::Nonce::try_assume_unique_for_key(&b64::url_decode(tag)?).ok()?;
+    let mut bytes = b64::url_decode(value)?;
+    let key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, recognition_key), b"sill-ethernet-v1");
+    let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key.as_ref()).ok()?);
+    let plain = key.open_in_place(nonce, aead::Aad::empty(), &mut bytes).ok()?;
+    let port = u16::from_be_bytes(plain.get(..2)?.try_into().ok()?);
+    let addr: IpAddr = match plain.len() {
+        6 | 14 => <[u8; 4]>::try_from(&plain[2..6]).ok()?.into(),
+        18 | 26 => <[u8; 16]>::try_from(&plain[2..18]).ok()?.into(),
+        _ => return None,
+    };
+    (port > 0).then_some((addr, port))
 }
 
 /// `rowMac`: the saved Mac a row stands for. `tagged` is the saved Mac whose recognition key makes
@@ -156,6 +199,19 @@ pub fn dial_hosts(row: &Row) -> Vec<(String, u16)> {
     v4.into_iter().chain(v6).map(|a| (a.to_string(), row.port)).collect()
 }
 
+/// As [`dial_hosts`] for a saved Mac: when its record says where its own Ethernet answers, and the row lists that
+/// address (so this device can reach that network), the Ethernet goes first.
+pub fn dial_hosts_for(row: &Row, mac: &SavedMac) -> Vec<(String, u16)> {
+    let mut out = dial_hosts(row);
+    let ethernet = row.ethernet.as_deref().zip(row.tag.as_deref()).and_then(|(e, tag)| open_ethernet(e, &mac.recognition_key, tag));
+    if let Some((addr, port)) = ethernet.filter(|(a, p)| *p == row.port && row.addrs.contains(a)) {
+        let first = (addr.to_string(), port);
+        out.retain(|a| *a != first);
+        out.insert(0, first);
+    }
+    out
+}
+
 // ---- the browser's restart backoff
 
 pub const BROWSER_BACKOFF: [u64; 6] = [1, 2, 4, 8, 16, 30];
@@ -213,6 +269,39 @@ pub fn reconnect_line(mac: &str, failed: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_shown_only_in_its_own_form() {
+        for ok in ["0.7.1", "1.0", "10.12.3.4", "0.7.1 (1712)"] {
+            assert_eq!(shown_version(ok).as_deref(), Some(ok));
+        }
+        for bad in ["", "dev", "1", "1.2.3.4.5", "0.7.1 1712", "0.7.1 (17a)", "0.7.1 (1712) x", "12345.1", "0..1"] {
+            assert_eq!(shown_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_macs_ethernet_goes_first_when_its_own_key_sealed_it() {
+        use ring::aead;
+        let mac = mac("id", "Studio", 3);
+        let nonce = [1, 2, 3, 4, 5, 6];
+        let tag = make_tag(&mac.recognition_key, nonce);
+        let key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &mac.recognition_key), b"sill-ethernet-v1");
+        let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key.as_ref()).unwrap());
+        let mut bytes = vec![0x1d, 0x1f, 10, 0, 0, 9];
+        key.seal_in_place_append_tag(aead::Nonce::try_assume_unique_for_key(&b64::url_decode(&tag).unwrap()).unwrap(), aead::Aad::empty(), &mut bytes).unwrap();
+        let sealed = b64::url_encode(&bytes);
+        assert_eq!(open_ethernet(&sealed, &mac.recognition_key, &tag), Some(("10.0.0.9".parse().unwrap(), 7455)));
+        assert_eq!(open_ethernet(&sealed, &[9; 32], &tag), None);
+        assert_eq!(open_ethernet("nonsense", &mac.recognition_key, &tag), None);
+        let mut r = row("Studio", Some(tag), HomeDoor::PairingRequired);
+        (r.port, r.ethernet) = (7455, Some(sealed));
+        r.addrs = vec!["10.0.0.2".parse().unwrap(), "10.0.0.9".parse().unwrap()];
+        let hosts = |r: &Row| dial_hosts_for(r, &mac).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        assert_eq!(hosts(&r), ["10.0.0.9", "10.0.0.2"]);
+        r.addrs.pop();
+        assert_eq!(hosts(&r), ["10.0.0.2"], "an address the row does not list is not made up");
+    }
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn mac(id: &str, name: &str, key: u8) -> SavedMac {
@@ -223,6 +312,7 @@ mod tests {
             recognition_key: [key; 32],
             remote_port: 7455,
             addresses: vec![],
+            remembered: vec![],
             paired_at: 0.0,
             last_connected_at: None,
             info_issued_at: 0.0,
@@ -231,7 +321,7 @@ mod tests {
         }
     }
     fn row(name: &str, tag: Option<String>, door: HomeDoor) -> Row {
-        Row { name: name.into(), addrs: vec![], port: 1, tag, door }
+        Row { name: name.into(), addrs: vec![], port: 1, tag, door, version: None, ethernet: None }
     }
 
     #[test]
@@ -308,6 +398,8 @@ mod tests {
             port: 9,
             tag: None,
             door: HomeDoor::Open,
+            version: None,
+            ethernet: None,
         };
         assert_eq!(dial_hosts(&r), vec![("10.0.0.5".to_string(), 9), ("fd00::2".to_string(), 9)]);
     }

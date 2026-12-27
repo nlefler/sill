@@ -191,3 +191,8 @@ Tests: 298 across the workspace (287 before), `cargo clippy --workspace --all-ta
 
   Zero-copy beats software from 4K up (3x at 4K, 5x at 8K) and read-back at every size; at 1080p the harness's per-frame work (and an import of ~tens of microseconds) leaves it just behind software, both far above 60 fps, with the CPU free. In a real window with `--mock` at 1080p and 4K the decoder kept up at 60 fps using about 1 s of CPU in 7 s.
 - **What remains / limits.** 8-bit 4:2:0 only (a P010 or non-NV12 export falls back); a dmabuf with more than 2 memory planes (compressed or auxiliary planes) or several objects falls back, which is not what iHD exports for decode here; the Vulkan adapter is picked as before (low power), and it is not checked against the VAAPI render node, so on a machine with two GPUs a mismatch shows up as an import error and a fallback; no explicit foreign-queue ownership transfer; a dmabuf is imported per picture (no cache keyed by the buffer; each costs a `vkCreateImage` and an allocation, small beside decoding); the crop clamp changes the CPU path's sampling by nothing visible. Not run: AMD or NVIDIA, Wayland compositors other than this one, a real Mac stream (the mock clip is x265 test video, no B-frames, 8-bit).
+
+## New upstream features (2026-12-26)
+
+The client caught up with upstream 8ac07f8d: what was added, decided and left out is in
+`docs/steps/2026-12-26-linux-client.md`. New crates: gilrs, rfd (portal), rustix, ring; `libudev` is a new build input.

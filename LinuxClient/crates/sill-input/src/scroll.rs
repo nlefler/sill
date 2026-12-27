@@ -79,8 +79,10 @@ impl Scroller {
         InputEvent::Scroll { x: at.0, y: at.1, dx, dy }
     }
 
-    fn gesture(phase: ScrollPhase, at: (f64, f64)) -> InputEvent {
-        InputEvent::ScrollGesture { phase, x: at.0, y: at.1 }
+    /// `reversed` goes on a begin when this client turned the deltas around: the Mac then swipes the way they went.
+    fn gesture(phase: ScrollPhase, at: (f64, f64), reverse: bool) -> InputEvent {
+        let begins = matches!(phase, ScrollPhase::Began | ScrollPhase::MomentumBegan);
+        InputEvent::ScrollGesture { phase, x: at.0, y: at.1, reversed: (reverse && begins).then_some(true) }
     }
 
     pub fn is_active(&self) -> bool {
@@ -91,7 +93,7 @@ impl Scroller {
     pub fn stop_momentum(&mut self) -> Vec<InputEvent> {
         if let State::Momentum { at, .. } = self.state {
             self.state = State::Idle;
-            return vec![Self::gesture(ScrollPhase::MomentumEnded, at)];
+            return vec![Self::gesture(ScrollPhase::MomentumEnded, at, self.cfg.reverse)];
         }
         vec![]
     }
@@ -99,8 +101,8 @@ impl Scroller {
     /// Everything open ends at once, with no coast (focus lost, the session ending).
     pub fn stop_all(&mut self) -> Vec<InputEvent> {
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Gesture { at, .. } => vec![Self::gesture(ScrollPhase::Ended, at)],
-            State::Momentum { at, .. } => vec![Self::gesture(ScrollPhase::MomentumEnded, at)],
+            State::Gesture { at, .. } => vec![Self::gesture(ScrollPhase::Ended, at, self.cfg.reverse)],
+            State::Momentum { at, .. } => vec![Self::gesture(ScrollPhase::MomentumEnded, at, self.cfg.reverse)],
             State::Idle => vec![],
         }
     }
@@ -134,7 +136,7 @@ impl Scroller {
                 }
                 if !matches!(self.state, State::Gesture { .. }) {
                     out.extend(self.stop_momentum());
-                    out.push(Self::gesture(ScrollPhase::Began, at));
+                    out.push(Self::gesture(ScrollPhase::Began, at, self.cfg.reverse));
                     self.state = State::Gesture { at, last: now, samples: vec![] };
                 }
                 out.extend(self.step(now, v, dx_px, dy_px));
@@ -164,7 +166,7 @@ impl Scroller {
 
     fn end_gesture(&mut self, now: f64, v: View, lift: bool) -> Vec<InputEvent> {
         let State::Gesture { at, samples, .. } = std::mem::replace(&mut self.state, State::Idle) else { return vec![] };
-        let mut out = vec![Self::gesture(ScrollPhase::Ended, at)];
+        let mut out = vec![Self::gesture(ScrollPhase::Ended, at, self.cfg.reverse)];
         if lift && self.cfg.momentum {
             let recent: Vec<_> = samples.iter().filter(|s| now - s.0 <= VELOCITY_WINDOW).collect();
             if let (Some(first), Some(last)) = (recent.first(), recent.last()) {
@@ -173,7 +175,7 @@ impl Scroller {
                     let (sx, sy) = recent.iter().skip(1).fold((0.0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
                     let (vx, vy) = (sx / dt, sy / dt);
                     if vx.hypot(vy) / v.scale > MIN_SPEED {
-                        out.push(Self::gesture(ScrollPhase::MomentumBegan, at));
+                        out.push(Self::gesture(ScrollPhase::MomentumBegan, at, self.cfg.reverse));
                         out.push(Self::scroll(at, vx * TICK / v.rect.w, vy * TICK / v.rect.h));
                         self.state = State::Momentum { at, vx, vy, last: now };
                     }
@@ -235,7 +237,7 @@ mod tests {
     const AT: (f64, f64) = (0.25, 0.75);
 
     fn gest(p: P) -> InputEvent {
-        InputEvent::ScrollGesture { phase: p, x: AT.0, y: AT.1 }
+        InputEvent::ScrollGesture { phase: p, x: AT.0, y: AT.1, reversed: None }
     }
     fn sc(dx: f64, dy: f64) -> InputEvent {
         InputEvent::Scroll { x: AT.0, y: AT.1, dx, dy }
@@ -258,7 +260,8 @@ mod tests {
         let mut s = Scroller::new(ScrollConfig { reverse: true, ..Default::default() });
         assert_eq!(s.wheel(view(), AT, 0.0, 1.0), vec![sc(0.0, -10.0 / 500.0)]);
         let out = s.pixels(0.0, view(), AT, Phase::Started, 0.0, 5.0);
-        assert_eq!(out, vec![gest(P::Began), sc(0.0, -5.0 / 500.0)]);
+        let began = InputEvent::ScrollGesture { phase: P::Began, x: AT.0, y: AT.1, reversed: Some(true) };
+        assert_eq!(out, vec![began, sc(0.0, -5.0 / 500.0)]);
     }
 
     #[test]
@@ -301,7 +304,7 @@ mod tests {
                         assert_eq!((x, y), AT);
                         steps.push(dy);
                     }
-                    InputEvent::ScrollGesture { phase: P::MomentumEnded, x, y } => {
+                    InputEvent::ScrollGesture { phase: P::MomentumEnded, x, y, .. } => {
                         assert_eq!((x, y), AT);
                         ended = true;
                     }
@@ -328,7 +331,7 @@ mod tests {
         assert!(s.is_active());
         let out = s.pixels(0.05, view(), (0.9, 0.9), Phase::Started, 0.0, 1.0);
         assert_eq!(out[0], gest(P::MomentumEnded));
-        assert_eq!(out[1], InputEvent::ScrollGesture { phase: P::Began, x: 0.9, y: 0.9 });
+        assert_eq!(out[1], InputEvent::ScrollGesture { phase: P::Began, x: 0.9, y: 0.9, reversed: None });
         // A wheel stops it too.
         let mut s = Scroller::new(ScrollConfig::default());
         s.pixels(0.00, view(), AT, Phase::Started, 0.0, 20.0);

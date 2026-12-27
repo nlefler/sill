@@ -43,12 +43,19 @@ pub struct CursorShape {
 }
 
 impl CursorShape {
+    /// The most points a side of a pointer may have, and its hotspot be from its corner.
+    pub const MAX_SIDE: f32 = 2048.0;
+
     pub fn decode(d: &[u8]) -> Option<CursorShape> {
         if d.len() <= 16 {
             return None;
         }
         let f = |i: usize| f32::from_bits(u32::from_be_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
-        Some(CursorShape { hotspot: (f(0), f(1)), size: (f(2), f(3)), png: d[16..].to_vec() })
+        let c = CursorShape { hotspot: (f(0), f(1)), size: (f(2), f(3)), png: d[16..].to_vec() };
+        // A shape no cursor has (a NaN, a size of 0, one larger than any screen's pointer) is dropped whole.
+        let side = |v: f32| v > 0.0 && v <= CursorShape::MAX_SIDE;
+        let spot = |v: f32| v.abs() <= CursorShape::MAX_SIDE;
+        (side(c.size.0) && side(c.size.1) && spot(c.hotspot.0) && spot(c.hotspot.1)).then_some(c)
     }
 
     pub fn encode(&self) -> Vec<u8> {

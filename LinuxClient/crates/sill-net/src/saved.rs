@@ -43,11 +43,23 @@ pub struct SavedAddress {
     /// From a verified kind 18 (replaced by the next one) rather than typed or scanned.
     #[serde(default)]
     pub learned: bool,
+    /// The Mac listed it as a VPN's (Tailscale's name, another VPN's address): kept when a later list lacks it.
+    #[serde(default)]
+    pub vpn: bool,
+}
+
+/// A VPN address the Mac listed once and does not now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Remembered {
+    pub host: String,
+    pub port: u16,
+    /// When the Mac last listed it, seconds since 1970.
+    pub listed_at: f64,
 }
 
 impl SavedAddress {
     pub fn typed(host: &str, port: u16) -> SavedAddress {
-        SavedAddress { host: host.into(), port, learned: false }
+        SavedAddress { host: host.into(), port, learned: false, vpn: false }
     }
 }
 
@@ -64,6 +76,9 @@ pub struct SavedMac {
     pub recognition_key: [u8; 32],
     pub remote_port: u16,
     pub addresses: Vec<SavedAddress>,
+    /// VPN addresses a later list left out, newest first: tried after the rest.
+    #[serde(default)]
+    pub remembered: Vec<Remembered>,
     pub paired_at: f64,
     #[serde(default)]
     pub last_connected_at: Option<f64>,
@@ -76,6 +91,9 @@ pub struct SavedMac {
 }
 
 pub const MAX_ADDRESSES: usize = 8;
+/// How long, in seconds, and how many VPN addresses a later list lacks are kept.
+pub const REMEMBER_FOR: f64 = 90.0 * 24.0 * 3600.0;
+pub const REMEMBER_CAP: usize = 4;
 
 impl SavedMac {
     /// Dial order: the one that last worked, then typed addresses, then learned ones, each once.
@@ -91,6 +109,9 @@ impl SavedMac {
         }
         self.addresses.iter().filter(|a| !a.learned).for_each(&mut push);
         self.addresses.iter().filter(|a| a.learned).for_each(&mut push);
+        for r in &self.remembered {
+            push(&SavedAddress { host: r.host.clone(), port: r.port, learned: true, vpn: true });
+        }
         out
     }
 
@@ -102,6 +123,7 @@ impl SavedMac {
         if *session_fp != self.fingerprint || info.mac_id != self.mac_id || info.issued_at <= self.info_issued_at {
             return false;
         }
+        let listed_before = self.info_issued_at.max(self.paired_at);
         self.info_issued_at = info.issued_at;
         if (1..=65535).contains(&info.remote_port) {
             self.remote_port = info.remote_port as u16;
@@ -114,15 +136,36 @@ impl SavedMac {
         for a in &info.addresses {
             let Ok(p) = addr::parse(&a.host) else { continue };
             let port = a.port.filter(|p| (1..=65535).contains(p)).map(|p| p as u16).unwrap_or(self.remote_port);
-            let s = SavedAddress { host: p.host, port, learned: true };
+            let s = SavedAddress { host: p.host, port, learned: true, vpn: a.kind == "vpn" };
             if !learned.contains(&s) && !self.addresses.iter().any(|t| !t.learned && t.host == s.host && t.port == s.port) {
                 learned.push(s);
             }
         }
-        self.addresses.retain(|a| !a.learned);
-        self.addresses.extend(learned);
-        self.addresses.truncate(MAX_ADDRESSES);
+        // A Mac with Remote Access off lists none: what it listed before stands.
+        if info.remote_access && !learned.is_empty() {
+            let (old, typed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.addresses).into_iter().partition(|a| a.learned);
+            self.addresses = typed;
+            self.addresses.extend(learned);
+            self.addresses.truncate(MAX_ADDRESSES);
+            self.remember(old, listed_before, info.issued_at);
+        } else {
+            self.remember(vec![], listed_before, info.issued_at);
+        }
         true
+    }
+
+    /// Keep the VPN addresses of `outgoing` (last listed at `at`) and those kept before that the list now lacks: each
+    /// once, none older than [`REMEMBER_FOR`], the newest first, at most [`REMEMBER_CAP`].
+    fn remember(&mut self, outgoing: Vec<SavedAddress>, at: f64, now: f64) {
+        let gone = outgoing.into_iter().filter(|a| a.vpn).map(|a| Remembered { host: a.host, port: a.port, listed_at: at.min(now) });
+        let mut all: Vec<Remembered> = gone.chain(std::mem::take(&mut self.remembered)).collect();
+        all.retain(|r| now - r.listed_at <= REMEMBER_FOR && !self.addresses.iter().any(|a| a.host.eq_ignore_ascii_case(&r.host) && a.port == r.port));
+        all.sort_by(|a, b| b.listed_at.total_cmp(&a.listed_at));
+        for r in all {
+            if self.remembered.len() < REMEMBER_CAP && !self.remembered.iter().any(|k| k.host.eq_ignore_ascii_case(&r.host) && k.port == r.port) {
+                self.remembered.push(r);
+            }
+        }
     }
 
     /// A goodbye `removed` or `pairingRequired` ends the pairing's use: no reconnect until paired
@@ -238,7 +281,8 @@ mod tests {
             fingerprint: [7; 32],
             recognition_key: [9; 32],
             remote_port: 7455,
-            addresses: vec![SavedAddress::typed("10.0.0.2", 7455), SavedAddress { host: "old.ts.net".into(), port: 7455, learned: true }],
+            addresses: vec![SavedAddress::typed("10.0.0.2", 7455), SavedAddress { host: "old.ts.net".into(), port: 7455, learned: true, vpn: false }],
+            remembered: vec![],
             paired_at: 1.0,
             last_connected_at: None,
             info_issued_at: 0.0,
@@ -280,7 +324,7 @@ mod tests {
     #[test]
     fn dial_order_prefers_last_worked_then_typed() {
         let m = mac();
-        let order = m.dial_order(Some(&SavedAddress { host: "old.ts.net".into(), port: 7455, learned: true }));
+        let order = m.dial_order(Some(&SavedAddress { host: "old.ts.net".into(), port: 7455, learned: true, vpn: false }));
         assert_eq!(order.iter().map(|a| a.host.as_str()).collect::<Vec<_>>(), ["old.ts.net", "10.0.0.2"]);
         let order = m.dial_order(None);
         assert_eq!(order.iter().map(|a| a.host.as_str()).collect::<Vec<_>>(), ["10.0.0.2", "old.ts.net"]);
@@ -313,6 +357,24 @@ mod tests {
         let hosts: Vec<_> = m.addresses.iter().map(|a| (a.host.as_str(), a.port, a.learned)).collect();
         assert_eq!(hosts, [("10.0.0.2", 7455, false), ("100.1.2.3", 8000, true)]);
         assert!(!m.apply_mac_info(&v, &fp), "not newer");
+    }
+
+    #[test]
+    fn a_vpn_address_a_later_list_lacks_is_kept_for_a_while() {
+        let mut m = mac();
+        let fp = m.fingerprint;
+        assert!(m.apply_mac_info(&MacInfoCheck::Verified(info(5.0, &m.mac_id)), &fp));
+        let mut home = info(10.0, &m.mac_id);
+        home.addresses = vec![MacAddress { host: "10.0.0.9".into(), port: None, kind: "lan".into(), via: "en0".into() }];
+        assert!(m.apply_mac_info(&MacInfoCheck::Verified(home.clone()), &fp));
+        assert_eq!(m.remembered, [Remembered { host: "100.1.2.3".into(), port: 8000, listed_at: 5.0 }]);
+        let hosts: Vec<_> = m.dial_order(None).into_iter().map(|a| a.host).collect();
+        assert_eq!(hosts, ["10.0.0.2", "10.0.0.9", "100.1.2.3"], "the remembered one last; the LAN one that went is gone");
+        // Remote Access off lists none: the list stands, and what is remembered ages.
+        home.issued_at = 10.0 + REMEMBER_FOR;
+        (home.remote_access, home.addresses) = (false, vec![]);
+        assert!(m.apply_mac_info(&MacInfoCheck::Verified(home), &fp));
+        assert!(m.remembered.is_empty() && m.addresses.iter().any(|a| a.host == "10.0.0.9"));
     }
 
     #[test]

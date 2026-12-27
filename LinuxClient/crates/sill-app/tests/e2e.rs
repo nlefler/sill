@@ -28,7 +28,7 @@ fn streams_decodes_and_draws_n_frames() {
             assert!(rep.rendered >= 150);
             let ((w, h), img) = rep.image.as_ref().unwrap();
             // testsrc has colour bars along the top: the picture is not black and not flat.
-            let lit = img.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 60).count();
+            let lit = img.as_chunks::<4>().0.iter().filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 60).count();
             assert!(lit > (w * h / 4) as usize, "picture drawn ({lit} lit pixels)");
         }
         // What the client said to the host.

@@ -1,4 +1,4 @@
-//! M7 end to end: the hub and controller against the in-process assert!(r.host.received().iter().filter(|m| m.kind == Kind::SelectSource).count() >= desktops_before, "a locked Mac is asked for the Desktop like any other");ock host (picks, launches, window buttons,
+//! M7 end to end: the hub and controller against the in-process mock host (picks, launches, window buttons,
 //! settings with their tokens and reverts, the locked-Mac cover, the switcher's pictures, the reconnect
 //! ladder, pairing, the Mac list), and the egui panels (layout, the video area, the input gate, an
 //! offscreen render when a GPU exists).
@@ -13,7 +13,7 @@ use sill_mockhost::{MockConfig, MockHost, MockPairing};
 use sill_net::saved::{SavedAddress, SavedMac, SavedMacs, Standing};
 use sill_net::{Identity, PinMode, SessionConfig};
 use sill_proto::*;
-use sill_ui_state::{ConnState, Model, SettingPick, UiIntent};
+use sill_ui_state::{ConnState, Model, PrefPick, SettingPick, UiIntent};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ fn saved_for(host: &MockHost) -> SavedMac {
         recognition_key: [0x33; 32],
         remote_port: 7455,
         addresses: vec![SavedAddress::typed("127.0.0.1", host.port())],
+        remembered: vec![],
         paired_at: 1.0,
         last_connected_at: None,
         info_issued_at: 0.0,
@@ -54,6 +55,7 @@ fn saved_for(host: &MockHost) -> SavedMac {
 }
 
 fn quick_link(identity: Identity, saved: SavedMacs, current: Option<String>, browser: Option<Arc<FakeBrowser>>) -> Link {
+    let dir = temp("link").parent().unwrap().to_path_buf();
     Link {
         identity,
         device: "test".into(),
@@ -63,6 +65,9 @@ fn quick_link(identity: Identity, saved: SavedMacs, current: Option<String>, bro
         session_config: SessionConfig { min_silence: Duration::from_millis(700), ping_interval: Duration::from_millis(100), connect_timeout: Duration::from_secs(3) },
         pair_rounds: Some(1000),
         current,
+        prefs: Some(dir.join("preferences.json")),
+        files: dir.join("files"),
+        recordings: dir.join("recordings"),
     }
 }
 
@@ -126,25 +131,23 @@ impl Rig {
 fn list(active: StreamSource, ids: &[u32]) -> WindowList {
     WindowList {
         mac_name: "Mock Mac".into(),
-        windows: ids.iter().map(|&id| WindowInfo { id, title: format!("Doc {id}"), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600 }).collect(),
+        windows: ids.iter().map(|&id| WindowInfo { id, title: format!("Doc {id}"), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600, full_screen: None, minimized: None }).collect(),
         active,
-        launch_id: None, host_version: None, protocol: None, gestures: None, clipboard: None, key_repeat: Some(1), locked: None, off_console: None,
+        key_repeat: Some(1),
+        ..Default::default()
     }
 }
 
 fn state(max_fps: i64) -> HostSettingsState {
     HostSettingsState {
-        settings: StreamSettings { max_fps, bitrate: 15_000_000, capture_scale: 2.0, prioritize_speed: false, virtual_display: false, direct_wireless: None, send_audio: None },
+        settings: StreamSettings { max_fps, bitrate: 15_000_000, capture_scale: 2.0, prioritize_speed: false, ..Default::default() },
         persistent: true,
         virtual_display_available: true,
         virtual_display_note: None,
         software_encoder: false,
         stream: Some(RunningStream { width: 1512, height: 982, fps: 60, mbps: 15, on_virtual_display: false }),
-        answering: None,
-        away: None,
-        link: None,
-        audio_note: None,
         session_paired: Some(true),
+        ..Default::default()
     }
 }
 
@@ -368,7 +371,7 @@ fn the_mac_list_classifies_discovered_rows_and_saved_macs() {
     while fake.starts() == 0 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let row = |name: &str, door| Row { name: name.into(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 4000, tag: None, door };
+    let row = |name: &str, door| Row { name: name.into(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 4000, tag: None, door, version: None, ethernet: None };
     fake.push(BrowserEvent::Resolved(row("Studio", HomeDoor::PairingRequired)));
     fake.push(BrowserEvent::Resolved(row("Old Mac", HomeDoor::Plain)));
     fake.push(BrowserEvent::Resolved(row("Guest", HomeDoor::Open)));
@@ -400,9 +403,9 @@ fn connected_model() -> Model {
         Arc::new(d)
     };
     m.windows = (1..=3)
-        .map(|i| sill_ui_state::WindowEntry { id: i, title: format!("Document {i}"), app: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600, thumb: Some(img(160, 100)), icon: Some(img(32, 32)) })
+        .map(|i| sill_ui_state::WindowEntry { id: i, title: format!("Document {i}"), app: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600, thumb: Some(img(160, 100)), icon: Some(img(32, 32)), full_screen: i == 2, minimized: i == 3 })
         .collect();
-    m.apps = vec![sill_ui_state::AppEntry { name: "Safari".into(), bundle_id: "com.apple.Safari".into(), icon: None }];
+    m.apps = vec![sill_ui_state::AppEntry { name: "Safari".into(), bundle_id: "com.apple.Safari".into(), icon: None, favorite: true, windows: 2, minimized: 1 }];
     m.settings = Some(sill_ui_state::SettingsView {
         shown: state(60).settings,
         pending: vec![],
@@ -411,6 +414,10 @@ fn connected_model() -> Model {
         virtual_display_note: Some("Needs Screen Recording".into()),
         software_encoder: false,
         running: Some("1512 x 982, 60 fps, 15 Mbps".into()),
+        frame_rates: vec![60, 120],
+        virtual_desktop: None,
+        unpaired: false,
+        link: None,
     });
     m
 }
@@ -472,7 +479,7 @@ fn clicking_the_panels_emits_intents() {
     m.active = StreamSource::Window(1);
     // Desktop is the first entry of the switcher, the windows follow.
     let intents = click(&mut g, &m, egui::pos2(120.0, 41.0));
-    assert!(intents.contains(&UiIntent::Pick(StreamSource::Desktop)), "{intents:?}");
+    assert!(intents.contains(&UiIntent::Desktop), "{intents:?}");
     let intents = click(&mut g, &m, egui::pos2(120.0, 300.0));
     assert!(intents.contains(&UiIntent::Pick(StreamSource::Window(2))), "{intents:?}");
     // Settings: the frame rate buttons.
@@ -480,9 +487,9 @@ fn clicking_the_panels_emits_intents() {
     g.local.settings_open = true;
     // Let the window settle where it anchors, then press "120 fps".
     g.run(raw(1280.0, 720.0, vec![]), &m);
-    let intents = click(&mut g, &m, egui::pos2(1055.0, 194.0));
+    let intents = click(&mut g, &m, egui::pos2(1036.0, 194.0));
     assert!(intents.contains(&UiIntent::Setting(SettingPick::FrameRate(120))), "{intents:?}");
-    let intents = click(&mut g, &m, egui::pos2(1203.0, 135.0));
+    let intents = click(&mut g, &m, egui::pos2(1185.0, 135.0));
     assert!(intents.contains(&UiIntent::Setting(SettingPick::Quality(40_000_000))), "{intents:?}");
 }
 
@@ -514,16 +521,16 @@ fn the_panels_render_offscreen() {
         eprintln!("no GPU adapter: skipping the offscreen render");
         return;
     };
-    let lit = img.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 120).count();
+    let lit = img.as_chunks::<4>().0.iter().filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 120).count();
     assert!(lit > 2000, "text and widgets are drawn ({lit} lit pixels)");
     if let Some(dir) = std::env::var_os("SILL_UI_DUMP") {
         let d = std::path::Path::new(&dir);
         sill_app::app::write_png(&d.join("panels.png"), (1280, 720), &img).unwrap();
         let mut idle = Model::default();
         idle.macs = vec![
-            sill_ui_state::MacRow { key: "a".into(), address: Some("192.168.1.5:47000".into()), open_door: false, name: "Studio".into(), word: "Paired".into(), saved: true, listed: true, dialable: true, needs_pairing: false },
-            sill_ui_state::MacRow { key: "b".into(), address: Some("192.168.1.6:47000".into()), open_door: false, name: "Old Mac".into(), word: "Update Sill on the Mac".into(), saved: false, listed: true, dialable: false, needs_pairing: false },
-            sill_ui_state::MacRow { key: "c".into(), address: None, open_door: false, name: "Mini".into(), word: "Not paired".into(), saved: false, listed: true, dialable: true, needs_pairing: true },
+            sill_ui_state::MacRow { key: "a".into(), address: Some("192.168.1.5:47000".into()), open_door: false, name: "Studio".into(), word: "Paired".into(), saved: true, listed: true, dialable: true, needs_pairing: false, version: Some("0.7.1".into()) },
+            sill_ui_state::MacRow { key: "b".into(), address: Some("192.168.1.6:47000".into()), open_door: false, name: "Old Mac".into(), word: "Update Sill on the Mac".into(), saved: false, listed: true, dialable: false, needs_pairing: false, version: Some("0.7.1".into()) },
+            sill_ui_state::MacRow { key: "c".into(), address: None, open_door: false, name: "Mini".into(), word: "Not paired".into(), saved: false, listed: true, dialable: true, needs_pairing: true, version: Some("0.7.1".into()) },
         ];
         idle.pairing.error = Some("Nothing answered at 10.0.0.9. Check the address, and that Sill is open on your Mac.".into());
         let img = gpu_image(&idle, 1000, 640, |_| {}).unwrap();
@@ -532,5 +539,138 @@ fn the_panels_render_offscreen() {
         locked.cover = Some(sill_ui_state::Cover { title: "Another user started controlling this Mac.".into(), detail: Some("Log in to your account to reactivate screen sharing with Sill.".into()), shade: sill_ui_state::Shade::Locked(sill_ui_state::Why::OtherUser) });
         let img = gpu_image(&locked, 1000, 640, |_| {}).unwrap();
         sill_app::app::write_png(&d.join("locked.png"), (1000, 640), &img).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------- what a newer Mac offers
+
+fn modern() -> Rig {
+    Rig::new(MockConfig { modern: true, ..Default::default() }, true, None)
+}
+
+fn folder(r: &Rig) -> std::path::PathBuf {
+    r.path.parent().unwrap().to_path_buf()
+}
+
+#[test]
+fn the_desktop_button_steps_through_the_macs_displays() {
+    let mut r = modern();
+    assert!(r.until(5.0, |m| m.desktop.dots == Some((1, 3))));
+    r.intent(UiIntent::Desktop);
+    assert!(r.until(5.0, |m| m.desktop.dots == Some((2, 3))), "{:?}", r.model.desktop);
+    // A window picked with Bring Windows to the Desktop on goes there; off, it shows by itself.
+    r.intent(UiIntent::Pick(StreamSource::Window(8)));
+    assert_eq!(r.host_got(5.0, Kind::BringToDesktop).len(), 1);
+    r.intent(UiIntent::Pref(PrefPick::BringToDesktop(false)));
+    assert!(r.until(5.0, |m| !m.prefs.bring_to_desktop));
+    r.intent(UiIntent::Pick(StreamSource::Window(8)));
+    assert!(r.until(5.0, |m| m.active == StreamSource::Window(8)));
+    assert_eq!(r.host_got(1.0, Kind::BringToDesktop).len(), 1);
+}
+
+#[test]
+fn files_go_both_ways() {
+    let mut r = modern();
+    assert!(r.until(5.0, |m| m.files.sends && m.files.gets && m.proven));
+    let mine = folder(&r).join("mine.txt");
+    std::fs::write(&mine, vec![7u8; 200_000]).unwrap();
+    r.intent(UiIntent::SendFiles(vec![mine]));
+    assert!(r.until(10.0, |m| m.files.note.as_deref().is_some_and(|n| n.contains("Downloads"))), "{:?}", r.model.files);
+    r.intent(UiIntent::GetFiles);
+    let got = |m: &Model| m.files.moving.is_none() && m.files.note.as_deref().is_some_and(|n| n.contains(sill_mockhost::modern::GIVEN_NAME));
+    assert!(r.until(10.0, got), "{:?}", r.model.files);
+}
+
+#[test]
+fn the_macs_stats_come_while_they_are_shown() {
+    let mut r = modern();
+    assert!(r.until(5.0, |m| m.offers.stats));
+    r.intent(UiIntent::ShowStats(true));
+    assert!(r.until(5.0, |m| m.mac_stats.is_some()));
+    let lines = sill_app::ui::mac_stats_lines(r.model.mac_stats.as_ref().unwrap());
+    assert!(lines.contains(&"captured: 60 fps, asked 120, held by its 60 Hz display".to_string()), "{lines:?}");
+    r.intent(UiIntent::ShowStats(false));
+    assert!(r.until(5.0, |m| m.mac_stats.is_none()));
+}
+
+#[test]
+fn a_recording_is_written_and_named() {
+    let c = sill_media::clip::embedded_720p();
+    let video = sill_mockhost::MockVideo { params: c.params, frames: c.frames.into_iter().map(|f| (f.keyframe, f.payload)).collect(), fps: 60.0, corrupt_frame: None, cursor_payload: None };
+    let mut r = Rig::new(MockConfig { modern: true, video: Some(video), ..Default::default() }, true, None);
+    assert!(r.until(5.0, |m| m.conn == ConnState::Connected));
+    r.intent(UiIntent::Record(true));
+    // Out of sight, the Mac is told to stop the picture only once the recording ended.
+    r.intent(UiIntent::Hidden(true));
+    assert!(r.until(10.0, |m| m.recording.is_some_and(|s| s > 2.5)));
+    r.intent(UiIntent::Record(false));
+    assert!(r.until(5.0, |m| m.recording.is_none() && m.notice.as_deref().is_some_and(|n| n.contains("Mock Mac recording.mp4"))), "{:?}", r.model.notice);
+    let takes = r.host_got(5.0, Kind::DeviceTakes);
+    assert_eq!(takes.len(), 1, "once, after the recording");
+}
+
+#[test]
+fn a_controller_reaches_the_mac_when_the_switch_is_on() {
+    use sill_app::pads::PadInput;
+    let mut r = modern();
+    assert!(r.until(5.0, |m| m.conn == ConnState::Connected));
+    let pad = |p| r.client.cmds.send(AppCommand::Pad(p)).unwrap();
+    let state = |held| PadInput::State { id: 5, state: PadState { held, ..PadState::neutral(0) } };
+    pad(PadInput::Attached { id: 5, name: "Pad".into() });
+    pad(state(pad::SOUTH));
+    r.intent(UiIntent::Pref(PrefPick::GameControllers(true)));
+    assert!(!r.host_got(5.0, Kind::Gamepad).is_empty());
+    r.client.cmds.send(AppCommand::Pad(state(pad::EAST))).unwrap();
+    let held = |r: &Rig| r.host_got(1.0, Kind::Gamepad).iter().filter_map(|m| PadStates::decode(&m.payload)).any(|s| s.pads.iter().any(|p| p.held == pad::EAST));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !held(&r) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(held(&r));
+}
+
+#[test]
+fn full_screen_leaves_the_picture_alone() {
+    let mut g = Gui::new();
+    let m = connected_model();
+    g.local.fullscreen = true;
+    let mut at = |x, y| {
+        g.run(raw(1280.0, 720.0, vec![egui::Event::PointerMoved(egui::pos2(x, y))]), &m);
+        let out = g.run(raw(1280.0, 720.0, vec![egui::Event::PointerMoved(egui::pos2(x + 1.0, y))]), &m);
+        (out.area, g.ctx.wants_pointer_input())
+    };
+    assert_eq!(at(600.0, 400.0), ([0.0, 0.0, 1280.0, 720.0], false));
+    // The bar comes at the top edge, over the picture, and goes again.
+    assert_eq!(at(600.0, 1.0).0, [0.0, 0.0, 1280.0, 720.0]);
+    assert!(at(600.0, 12.0).1, "the bar takes the pointer");
+    at(600.0, 400.0);
+    assert!(!at(600.0, 401.0).1);
+}
+
+#[test]
+fn a_newer_macs_panels_render_offscreen() {
+    let mut r = modern();
+    r.intent(UiIntent::ShowStats(true));
+    assert!(r.until(5.0, |m| m.mac_stats.is_some() && m.settings.is_some() && m.files.sends));
+    let Some(img) = gpu_image(&r.model, 1400, 900, |g| {
+        (g.local.settings_open, g.local.stats_open, g.local.files_open) = (true, true, true);
+    }) else {
+        eprintln!("no GPU adapter: skipping the offscreen render");
+        return;
+    };
+    if let Some(dir) = std::env::var_os("SILL_UI_DUMP") {
+        sill_app::app::write_png(&std::path::Path::new(&dir).join("newer.png"), (1400, 900), &img).unwrap();
+    }
+}
+
+#[test]
+fn the_font_has_every_symbol_the_panels_use() {
+    let mut g = Gui::new();
+    g.run(raw(800.0, 600.0, vec![]), &Model::default());
+    let id = egui::FontId::proportional(14.0);
+    let source = include_str!("../src/ui.rs");
+    for part in source.split("\\u{").skip(1) {
+        let c = char::from_u32(u32::from_str_radix(part.split('}').next().unwrap(), 16).unwrap()).unwrap();
+        assert!(g.ctx.fonts(|f| f.has_glyph(&id, c)), "no glyph for U+{:04X}", c as u32);
     }
 }

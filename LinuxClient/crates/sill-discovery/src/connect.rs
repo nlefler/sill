@@ -69,6 +69,7 @@ pub async fn connect_saved(
         return ConnectOutcome::NotAllowed;
     }
     opts.pin = PinMode::Pinned(mac.fingerprint);
+    opts.proven = true; // the handshake completes only for the Mac that holds the paired key
     opts.config.connect_timeout = cfg.timeout;
     race(candidates(mac, discovered), opts, cfg.stagger).await
 }
@@ -76,6 +77,7 @@ pub async fn connect_saved(
 /// Manual add: one address, with the pin the caller has (`TrustOnFirstUse` for an unpaired open door).
 pub async fn connect_by_address(host: &str, port: u16, pin: PinMode, mut opts: ConnectOptions, cfg: &DialConfig) -> ConnectOutcome {
     opts.pin = pin;
+    opts.proven = false;
     opts.config.connect_timeout = cfg.timeout;
     race(vec![(host.to_string(), port)], opts, cfg.stagger).await
 }

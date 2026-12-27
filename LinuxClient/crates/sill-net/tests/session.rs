@@ -13,6 +13,9 @@ fn opts(_host: &MockHost, id: &Identity, pin: PinMode) -> ConnectOptions {
         identity: id.clone(),
         pin,
         device: "Test Linux".into(),
+        name: Some("nook".into()),
+        proven: true,
+        desktop_start: false,
         app_version: "0.1.0".into(),
         build: "1".into(),
         config: SessionConfig { min_silence: Duration::from_millis(700), ..Default::default() },
@@ -70,7 +73,7 @@ async fn handshake_with_pin_hello_first_then_opening() {
     let h: Hello = decode_json(&got[0].payload).unwrap();
     assert_eq!(h.protocol, Some(1));
     assert_eq!(h.device.as_deref(), Some("Test Linux"));
-    assert_eq!(h.audio, None);
+    assert_eq!((h.name.as_deref(), h.files, h.gamepads, h.desktop_start), (Some("nook"), Some(1), Some(1), None));
     assert_eq!(host.client_fingerprints(), vec![id.fingerprint]);
 }
 
@@ -217,8 +220,8 @@ async fn commands_arrive_as_sent() {
     assert!(s.handle.send(Command::Input(ev.clone())));
     assert!(s.handle.send(Command::SelectSource(StreamSource::Window(7))));
     // A viewport is held to the host's bounds on the way out; one with no size is not sent.
-    assert!(s.handle.send(Command::Viewport(Viewport { width: 1e9, height: 600.0, scale: None, local_cursor: None, fps: Some(60) })));
-    assert!(!s.handle.send(Command::Viewport(Viewport { width: 0.0, height: 600.0, scale: None, local_cursor: None, fps: None })));
+    assert!(s.handle.send(Command::Viewport(Viewport { width: 1e9, height: 600.0, scale: None, local_cursor: None, fps: Some(60), ..Default::default() })));
+    assert!(!s.handle.send(Command::Viewport(Viewport { width: 0.0, height: 600.0, scale: None, local_cursor: None, fps: None, ..Default::default() })));
     assert!(host.wait_for(T, |m| m.iter().any(|x| x.kind == Kind::Viewport)).await);
     let got = host.received();
     let input = got.iter().find(|m| m.kind == Kind::Input).unwrap();
@@ -236,4 +239,46 @@ async fn local_close_ends_with_local() {
     s.handle.close();
     let Event::Closed(r) = until(&mut s, |e| matches!(e, Event::Closed(_))).await else { unreachable!() };
     assert_eq!(r, CloseReason::Local);
+}
+
+#[tokio::test]
+async fn a_mac_of_today_answers_the_new_kinds() {
+    let host = MockHost::start(MockConfig { modern: true, ..Default::default() }).await.unwrap();
+    let (mut s, _) = open(&host).await;
+    assert!(s.handle.proven());
+    let Event::WindowList(l) = until(&mut s, |e| matches!(e, Event::WindowList(_))).await else { unreachable!() };
+    assert_eq!((l.desktop_displays, l.desktop_display, l.files), (Some(3), Some(1), Some(2)));
+    s.handle.send(Command::NextDisplay);
+    let Event::WindowList(l) = until(&mut s, |e| matches!(e, Event::WindowList(_))).await else { unreachable!() };
+    assert_eq!(l.desktop_display, Some(2));
+    s.handle.send(Command::MacStats(true));
+    assert!(matches!(until(&mut s, |e| matches!(e, Event::MacStats(_))).await, Event::MacStats(m) if m.encode_ms == Some(3.4)));
+    s.handle.send(Command::AppDates(AppDatesAsk { of: AppDates::USED.into() }));
+    until(&mut s, |e| matches!(e, Event::AppDates(d) if d.dates.len() == 2)).await;
+    s.handle.send(Command::PadList(PadList { pads: Some(vec![PadEntry { slot: Some(0), ..Default::default() }]) }));
+    until(&mut s, |e| matches!(e, Event::PadStatus(p) if p.state.as_deref() == Some("on"))).await;
+    s.handle.send(Command::FileTransfer(FileTransfer::pick(5)));
+    until(&mut s, |e| matches!(e, Event::FileTransfer(t) if t.op == "offer" && t.asked == Some(true))).await;
+    assert!(!s.handle.send(Command::BringToDesktop(BringToDesktop::default())), "neither window nor app");
+}
+
+#[tokio::test]
+async fn what_is_this_devices_own_stays_from_a_mac_not_paired_with() {
+    let host = MockHost::start(MockConfig { modern: true, ..Default::default() }).await.unwrap();
+    let id = Identity::generate_in_memory().unwrap();
+    let o = ConnectOptions { proven: false, ..opts(&host, &id, PinMode::TrustOnFirstUse) };
+    let mut s = connect(("127.0.0.1", host.port()), o).await.unwrap();
+    until(&mut s, |e| matches!(e, Event::WindowList(_))).await;
+    let h: Hello = decode_json(&host.received()[0].payload).unwrap();
+    assert_eq!((h.name, h.files), (None, None), "no name, and no files taken");
+    assert!(!s.handle.send(Command::FileTransfer(FileTransfer::pick(1))));
+    assert!(!s.handle.send(Command::FileChunk(FileChunk { id: 1, total: 0, offset: 0, bytes: vec![] })));
+    assert!(!s.handle.send(Command::Clipboard(Clipboard::subscription(false))));
+    assert!(s.handle.send(Command::Clipboard(Clipboard::text("a paste").unwrap())), "a paste is the person's own act");
+    // What such a Mac sends of the kind is not heard.
+    host.send(&Message::new(Kind::Clipboard, 0.0, false, encode_json(&Clipboard::text("planted").unwrap())));
+    host.send(&Message::new(Kind::FileTransfer, 0.0, false, FileTransfer::offer(1, vec![], None).payload().unwrap()));
+    host.send(&Message::new(Kind::MacStats, 0.0, false, b"{}".to_vec()));
+    let e = until(&mut s, |e| matches!(e, Event::Clipboard(_) | Event::FileTransfer(_) | Event::MacStats(_))).await;
+    assert!(matches!(e, Event::MacStats(_)), "{e:?}");
 }

@@ -6,29 +6,37 @@
 //! [`Effect::Hub`].
 
 use crate::auto_desktop::AutoDesktop;
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{Clip, ClipboardSync};
+use crate::desktop;
 use crate::gestures::GestureGate;
 use crate::menus::MenuState;
 use crate::ledger::{self, Ledger};
 use crate::locked::{LockedMac, Shade};
 use crate::model::*;
+use crate::pads::{PadSend, Pads};
+use crate::prefs::{AppOrder, PrefPick, Prefs};
 use crate::switcher::Switcher;
 use sill_net::Command;
-use sill_proto::{QUALITY_PRESETS, AppInfo, HostSettingsChange, HostSettingsState, StreamSource, WindowCommand, WindowList};
+use sill_proto::{QUALITY_PRESETS, AppDates, AppDatesAsk, AppInfo, BringToDesktop, DeviceTakes, InputEvent, MacStats, PadStatus, HostSettingsChange, HostSettingsState, StreamSource, WindowCommand, WindowList};
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a few at a time, never stored
 pub enum Effect {
     Send(Command),
     Hub(UiIntent),
-    /// Put this text on the local clipboard (the Mac's copy).
-    WriteClipboard(String),
+    /// Put this on the local clipboard (the Mac's copy).
+    WriteClipboard(Clip),
+    /// This computer's switches changed: keep them.
+    SavePrefs,
 }
 
 /// How long a notice ("kept its setting") stays up.
 pub const NOTICE_SECS: f64 = 6.0;
 
 /// `SettingsChoices` (HostSettings.swift): what a device may pick besides the bitrate presets.
-pub const MAX_FPS_CHOICES: [i64; 2] = [60, 120];
+pub const MAX_FPS_CHOICES: [i64; 3] = [30, 60, 120];
+/// What a Mac that names no rates takes.
+pub const FPS_BEFORE_RATES: [i64; 2] = [60, 120];
 pub const CAPTURE_SCALE_CHOICES: [f64; 2] = [2.0, 1.0];
 
 #[derive(Debug)]
@@ -45,6 +53,22 @@ pub struct Controller {
     pub clip: ClipboardSync,
     pub menus: MenuState,
     pub gestures: GestureGate,
+    pub prefs: Prefs,
+    pub pads: Pads,
+    /// The session is pinned to a Mac this computer paired with.
+    proven: bool,
+    /// This window has the keyboard.
+    active: bool,
+    hidden: bool,
+    /// What the Mac was last told of [`hidden`](Self::hidden).
+    told_hidden: bool,
+    apps_open: bool,
+    stats_open: bool,
+    /// The Mac was asked for its stats on this connection.
+    stats_asked: bool,
+    mac_stats: Option<MacStats>,
+    used: std::collections::HashMap<String, f64>,
+    updated: std::collections::HashMap<String, f64>,
 }
 
 impl Default for Controller {
@@ -62,6 +86,18 @@ impl Default for Controller {
             clip: ClipboardSync::new(true),
             menus: MenuState::new(),
             gestures: GestureGate::default(),
+            prefs: Prefs::default(),
+            pads: Pads::default(),
+            proven: true,
+            active: true,
+            hidden: false,
+            told_hidden: false,
+            apps_open: false,
+            stats_open: false,
+            stats_asked: false,
+            mac_stats: None,
+            used: Default::default(),
+            updated: Default::default(),
         }
     }
 }
@@ -71,15 +107,118 @@ impl Controller {
         Controller::default()
     }
 
-    /// A new session: everything of the old one is forgotten (the ledger is never persisted).
-    pub fn session_started(&mut self) {
-        // The clipboard switch is the person's and outlives a session.
-        let share = self.clip.switch_on();
-        *self = Controller { clip: ClipboardSync::new(share), ..Controller::default() };
+    pub fn with_prefs(prefs: Prefs) -> Controller {
+        let mut c = Controller { prefs, ..Controller::default() };
+        c.forget_session(true);
+        c
+    }
+
+    /// Everything of the last session goes (the ledger is never persisted); the person's switches, what is open in
+    /// the window and the attached controllers stay.
+    fn forget_session(&mut self, proven: bool) {
+        let old = std::mem::take(self);
+        let mut clip = ClipboardSync::new(old.prefs.share_clipboard);
+        clip.set_images(0.0, old.prefs.clipboard_images);
+        let mut pads = old.pads;
+        pads.session_started();
+        *self = Controller {
+            clip,
+            pads,
+            prefs: old.prefs,
+            proven,
+            active: old.active,
+            hidden: old.hidden,
+            apps_open: old.apps_open,
+            stats_open: old.stats_open,
+            ..Controller::default()
+        };
+    }
+
+    /// A new session. `proven`: pinned to a saved Mac's key.
+    pub fn session_started(&mut self, proven: bool) {
+        self.forget_session(proven);
     }
 
     pub fn session_ended(&mut self) {
-        self.session_started();
+        self.forget_session(true);
+    }
+
+    fn host(&self) -> Option<&WindowList> {
+        self.switcher.list.as_ref()
+    }
+
+    fn host_takes(&self, f: impl Fn(&WindowList) -> Option<i64>) -> bool {
+        self.host().and_then(f).unwrap_or(0) >= 1
+    }
+
+    /// Whether a picked window or app comes to the Desktop (kind 54).
+    fn brings(&self) -> bool {
+        self.prefs.bring_to_desktop && self.host_takes(|l| l.desktop_pick)
+    }
+
+    /// What the Mac is owed besides picks: whether to send the picture, its stats, the apps' dates.
+    fn owed(&mut self) -> Vec<Effect> {
+        let mut out = vec![];
+        if self.hidden != self.told_hidden && self.host_takes(|l| l.device_takes) {
+            self.told_hidden = self.hidden;
+            out.push(Effect::Send(Command::Takes(DeviceTakes::picture(!self.hidden))));
+        }
+        if self.stats_open != self.stats_asked && self.host_takes(|l| l.stats) {
+            self.stats_asked = self.stats_open;
+            if !self.stats_open {
+                self.mac_stats = None;
+            }
+            out.push(Effect::Send(Command::MacStats(self.stats_open)));
+        }
+        out
+    }
+
+    fn ask_dates(&self) -> Vec<Effect> {
+        let of = match self.prefs.app_order {
+            AppOrder::Name => return vec![],
+            AppOrder::Used => AppDates::USED,
+            AppOrder::Updated => AppDates::UPDATED,
+        };
+        if !self.apps_open || !self.host_takes(|l| l.app_dates) {
+            return vec![];
+        }
+        vec![Effect::Send(Command::AppDates(AppDatesAsk { of: of.into() }))]
+    }
+
+    pub fn on_app_dates(&mut self, d: AppDates) {
+        if d.of == AppDates::USED {
+            self.used = d.dates;
+        } else {
+            self.updated = d.dates;
+        }
+    }
+
+    pub fn on_mac_stats(&mut self, s: MacStats) {
+        if self.stats_open {
+            self.mac_stats = Some(s);
+        }
+    }
+
+    pub fn on_pad_status(&mut self, s: PadStatus) {
+        self.pads.status = Some(s);
+    }
+
+    /// This window has the keyboard, or lost it: controllers play only while it does.
+    pub fn set_active(&mut self, now: f64, active: bool) -> Vec<Effect> {
+        self.active = active;
+        self.poll_pads(now)
+    }
+
+    /// What the controllers owe the Mac: call after each reading, so nothing waits for a tick.
+    pub fn poll_pads(&mut self, now: f64) -> Vec<Effect> {
+        let Some(host) = self.host().map(|l| l.gamepads) else { return vec![] };
+        let playing = self.active && !self.hidden && self.shade.is_none();
+        let on = self.prefs.game_controllers;
+        let send = |p| Effect::Send(match p {
+            PadSend::List(l) => Command::PadList(l),
+            PadSend::States(s) => Command::PadStates(s),
+        });
+        self.pads.poll(now, on, playing, host).into_iter().map(send).collect()
     }
 
     pub fn set_worst_rtt(&mut self, rtt_s: Option<f64>) {
@@ -98,7 +237,9 @@ impl Controller {
         self.switcher.on_list(l);
         self.pending_pick = None;
         let was = self.shade;
-        self.shade = LockedMac::shade_after_list(self.shade, LockedMac::why(l));
+        // The view from behind another user's screen shows without a cover.
+        let why = LockedMac::why(l).filter(|_| !LockedMac::views(l));
+        self.shade = LockedMac::shade_after_list(self.shade, why);
         if self.shade == Some(Shade::Unlocking) && was != Some(Shade::Unlocking) {
             self.unlocking_since = Some(now);
         }
@@ -106,7 +247,8 @@ impl Controller {
             self.unlocking_since = None;
         }
         let mut out = vec![];
-        if let Some(c) = self.clip.on_host_list(now, l.clipboard) {
+        // The clipboard is shared with a Mac this computer paired with, and no other.
+        if let Some(c) = self.clip.on_host_list(now, l.clipboard.filter(|_| self.proven)) {
             out.push(Effect::Send(Command::Clipboard(c)));
         }
         self.gestures.on_host_list(l.gestures);
@@ -118,26 +260,36 @@ impl Controller {
         if self.auto.on_list(now, l, self.worst_rtt) {
             out.push(Effect::Send(Command::SelectSource(StreamSource::Desktop)));
         }
+        out.extend(self.owed());
+        out.extend(self.poll_pads(now));
         out
     }
 
-    pub fn on_settings(&mut self, now: f64, s: &HostSettingsState) {
+    pub fn on_settings(&mut self, now: f64, s: &HostSettingsState) -> Vec<Effect> {
         self.paired = s.session_paired;
         let refused = self.ledger.receive(s);
         if !refused.is_empty() {
             let m = format!("{} kept its setting.", self.mac());
             self.say(now, m);
         }
+        // Bring Windows to the Desktop starts as the Mac's own switch for its Virtual Desktop had it, once.
+        match s.settings.virtual_desktop_apps {
+            Some(on) if !self.prefs.bring_seeded => {
+                self.prefs.apply(&PrefPick::BringToDesktop(on));
+                vec![Effect::SavePrefs]
+            }
+            _ => vec![],
+        }
     }
 
     /// The Mac's kind 32.
     pub fn on_clipboard(&mut self, clip: &sill_proto::Clipboard) -> Vec<Effect> {
-        self.clip.on_host_text(clip).map(Effect::WriteClipboard).into_iter().collect()
+        self.clip.on_host_clip(clip).map(Effect::WriteClipboard).into_iter().collect()
     }
 
     /// A look at the local clipboard (the app polls while [`ClipboardSync::looking`]).
-    pub fn on_local_clipboard(&mut self, now: f64, text: Option<&str>) -> Vec<Effect> {
-        self.clip.on_local(now, text).map(|c| Effect::Send(Command::Clipboard(c))).into_iter().collect()
+    pub fn on_local_clipboard(&mut self, now: f64, clip: Option<Clip>) -> Vec<Effect> {
+        self.clip.on_local_clip(now, clip).map(|c| Effect::Send(Command::Clipboard(c))).into_iter().collect()
     }
 
     /// The Mac's kind 24. `true` when the window should redraw.
@@ -187,6 +339,7 @@ impl Controller {
         if self.auto.poll(now) {
             out.push(Effect::Send(Command::SelectSource(StreamSource::Desktop)));
         }
+        out.extend(self.poll_pads(now));
         out
     }
 
@@ -208,6 +361,10 @@ impl Controller {
         match i {
             UiIntent::Pick(src) => {
                 // No duplicate pick: the source already streaming, or one already asked for.
+                if let (StreamSource::Window(id), true) = (src, self.brings()) {
+                    self.auto.chose();
+                    return vec![Effect::Send(Command::BringToDesktop(BringToDesktop { window: Some(id), app: None, fill: Some(self.prefs.bring_fill) }))];
+                }
                 if self.switcher.active == Some(src) || self.pending_pick == Some(src) {
                     return vec![];
                 }
@@ -217,6 +374,9 @@ impl Controller {
             }
             UiIntent::Launch(bundle) => {
                 self.auto.chose();
+                if self.brings() {
+                    return vec![Effect::Send(Command::BringToDesktop(BringToDesktop { window: None, app: Some(bundle), fill: Some(self.prefs.bring_fill) }))];
+                }
                 vec![Effect::Send(Command::LaunchApp(bundle))]
             }
             UiIntent::WindowButton { id, action } => {
@@ -226,7 +386,47 @@ impl Controller {
                 vec![Effect::Send(Command::WindowCommand(WindowCommand { id, action }))]
             }
             UiIntent::Setting(p) => self.setting(now, p),
-            UiIntent::SetClipboard(on) => self.clip.set_switch(now, on).map(|c| Effect::Send(Command::Clipboard(c))).into_iter().collect(),
+            UiIntent::Desktop => {
+                if self.host().is_some_and(|l| desktop::button(l, false).steps) {
+                    self.auto.chose();
+                    return vec![Effect::Send(Command::NextDisplay)];
+                }
+                self.intent(now, UiIntent::Pick(StreamSource::Desktop))
+            }
+            UiIntent::Pref(p) => {
+                self.prefs.apply(&p);
+                let mut out = vec![Effect::SavePrefs];
+                let clip = match p {
+                    PrefPick::ShareClipboard(on) => self.clip.set_switch(now, on),
+                    PrefPick::ClipboardImages(on) => self.clip.set_images(now, on),
+                    _ => None,
+                };
+                out.extend(clip.map(|c| Effect::Send(Command::Clipboard(c))));
+                match p {
+                    PrefPick::GameControllers(_) => out.extend(self.poll_pads(now)),
+                    PrefPick::AppOrder(_) => out.extend(self.ask_dates()),
+                    _ => {}
+                }
+                out
+            }
+            UiIntent::AppsOpen(open) => {
+                self.apps_open = open;
+                self.ask_dates()
+            }
+            UiIntent::ShowStats(open) => {
+                self.stats_open = open;
+                self.owed()
+            }
+            UiIntent::Hidden(hidden) => {
+                self.hidden = hidden;
+                let mut out = self.owed();
+                out.extend(self.poll_pads(now));
+                out
+            }
+            UiIntent::SpecialKey(name) if self.host_takes(|l| l.special_keys) => {
+                vec![Effect::Send(Command::Input(InputEvent::SpecialKey { name: name.into(), modifiers: 0 }))]
+            }
+            UiIntent::SpecialKey(_) => vec![],
             UiIntent::OpenMenu { id, title } => self.menus.open(now, &id, &title).map(|f| Effect::Send(Command::FetchMenu(f))).into_iter().collect(),
             UiIntent::PressMenu { id, title } => self.menus.press(now, &id, &title).map(|p| Effect::Send(Command::PressMenu(p))).into_iter().collect(),
             UiIntent::Gesture { name, fingers } => self.gestures.send(now, &name, fingers).map(|g| Effect::Send(Command::Gesture(g))).into_iter().collect(),
@@ -234,11 +434,48 @@ impl Controller {
         }
     }
 
+    /// The rates to offer: those of ours the Mac names, or what every Mac took before it named any.
+    fn frame_rates(&self) -> Vec<i64> {
+        match self.ledger.host().and_then(|h| h.frame_rates.as_ref()) {
+            Some(r) => MAX_FPS_CHOICES.into_iter().filter(|f| r.contains(f)).collect(),
+            None => FPS_BEFORE_RATES.to_vec(),
+        }
+    }
+
+    /// The Apps list: the favorites first, then by the order picked (an app without a date last), by name within it.
+    fn app_entries(&self) -> Vec<AppEntry> {
+        let sw = &self.switcher;
+        let dates = match self.prefs.app_order {
+            AppOrder::Name => None,
+            AppOrder::Used => Some(&self.used),
+            AppOrder::Updated => Some(&self.updated),
+        };
+        let mut apps: Vec<AppEntry> = sw
+            .apps
+            .iter()
+            .map(|a| {
+                let own = sw.windows.iter().filter(|w| w.bundle_id == a.bundle_id);
+                AppEntry {
+                    name: a.name.clone(),
+                    bundle_id: a.bundle_id.clone(),
+                    icon: sw.icon(&a.bundle_id),
+                    favorite: self.prefs.favorites.contains(&a.bundle_id),
+                    windows: own.clone().count(),
+                    minimized: own.filter(|w| w.minimized == Some(true)).count(),
+                }
+            })
+            .collect();
+        // The sort is stable, and the switcher's order is by name.
+        let date = |a: &AppEntry| dates.and_then(|d| d.get(&a.bundle_id).copied()).unwrap_or(0.0);
+        apps.sort_by(|a, b| b.favorite.cmp(&a.favorite).then(date(b).total_cmp(&date(a))));
+        apps
+    }
+
     fn setting(&mut self, now: f64, p: SettingPick) -> Vec<Effect> {
         let mut c = HostSettingsChange::default();
         match p {
             SettingPick::Quality(b) if QUALITY_PRESETS.iter().any(|p| p.1 == b) => c.bitrate = Some(b),
-            SettingPick::FrameRate(f) if MAX_FPS_CHOICES.contains(&f) => c.max_fps = Some(f),
+            SettingPick::FrameRate(f) if self.frame_rates().contains(&f) => c.max_fps = Some(f),
             SettingPick::Scale(s) if CAPTURE_SCALE_CHOICES.contains(&s) => c.capture_scale = Some(s),
             SettingPick::PrioritizeSpeed(v) => c.prioritize_speed = Some(v),
             SettingPick::VirtualDisplay(v) => {
@@ -248,6 +485,14 @@ impl Controller {
                 }
                 c.virtual_display = Some(v)
             }
+            SettingPick::VirtualDesktop(v) => {
+                let can = self.ledger.host().and_then(|h| h.virtual_desktop_state.as_ref()).is_some_and(|s| s.available);
+                if v && !can {
+                    return vec![];
+                }
+                c.virtual_desktop = Some(v)
+            }
+            SettingPick::FillPicture(v) => c.fill_picture = Some(v),
             _ => return vec![],
         }
         let token = ledger::next_token();
@@ -271,9 +516,11 @@ impl Controller {
                 height: w.height,
                 thumb: sw.thumbs.get(w.id),
                 icon: sw.icon(&w.bundle_id),
+                full_screen: w.full_screen == Some(true),
+                minimized: w.minimized == Some(true),
             })
             .collect();
-        let apps = sw.apps.iter().map(|a| AppEntry { name: a.name.clone(), bundle_id: a.bundle_id.clone(), icon: sw.icon(&a.bundle_id) }).collect();
+        let apps = self.app_entries();
         let mac = sw.mac_name.clone();
         let title = match (sw.active_window(), mac.is_empty()) {
             (Some(w), false) => format!("{} - {}", Switcher::label(w), mac),
@@ -282,7 +529,9 @@ impl Controller {
             (None, true) => "Sill".into(),
         };
         let cover = self.shade.map(|s| Cover { title: LockedMac::title(&mac, s), detail: LockedMac::detail(s, self.paired), shade: s });
-        let locked_line = sw.locked.map(|w| LockedMac::line(&mac, w));
+        let list = self.host();
+        let views = list.is_some_and(LockedMac::views);
+        let locked_line = if views { Some(LockedMac::VIEW_LINE.to_string()) } else { sw.locked.map(|w| LockedMac::line(&mac, w)) };
         let settings = self.ledger.host().map(|h| SettingsView {
             shown: self.ledger.displayed().unwrap_or_else(|| h.settings.clone()),
             pending: self.ledger.pending_fields(),
@@ -291,6 +540,10 @@ impl Controller {
             virtual_display_note: h.virtual_display_note.clone(),
             software_encoder: h.software_encoder,
             running: h.stream.as_ref().map(|s| format!("{} x {}, {} fps, {} Mbps", s.width, s.height, s.fps, s.mbps)),
+            frame_rates: self.frame_rates(),
+            virtual_desktop: h.virtual_desktop_state.clone().filter(|_| h.settings.virtual_desktop.is_some()),
+            unpaired: h.session_paired == Some(false),
+            link: h.came_in_on.clone(),
         });
         Model {
             conn: ConnState::Connected,
@@ -305,11 +558,34 @@ impl Controller {
             notice: self.notice.as_ref().map(|(t, _)| t.clone()),
             macs: vec![],
             pairing: PairingView::default(),
-            clipboard: ClipboardView { offered: self.clip.offered(), on: self.clip.switch_on() },
+            clipboard: ClipboardView { offered: self.clip.offered(), offers_images: self.clip.offers_images(), images: self.clip.images_on(), on: self.clip.switch_on() },
             menus: self.menus.view().cloned(),
             gestures: self.gestures.available(),
+            desktop: list.map(|l| desktop::button(l, self.prefs.start_on_virtual)).unwrap_or_default(),
+            battery: list.and_then(|l| l.mac_battery.as_ref()).and_then(battery_words),
+            picture_line: list.and_then(|l| LockedMac::picture_line(l, self.paired)),
+            prefs: self.prefs.clone(),
+            offers: Offers {
+                desktop_pick: self.host_takes(|l| l.desktop_pick),
+                desktop_start: self.host_takes(|l| l.desktop_start),
+                app_dates: self.host_takes(|l| l.app_dates),
+                stats: self.host_takes(|l| l.stats),
+                special_keys: self.host_takes(|l| l.special_keys),
+            },
+            mac_stats: self.mac_stats.clone(),
+            files: Default::default(),
+            pads_note: self.pads.footnote(self.prefs.game_controllers, self.mac(), list.and_then(|l| l.gamepads)),
+            recording: None,
+            proven: self.proven,
         }
     }
+}
+
+/// The Mac's battery in a few words; nothing for a Mac without one.
+fn battery_words(b: &sill_proto::MacBattery) -> Option<String> {
+    let p = b.percent.filter(|p| (0..=100).contains(p))?;
+    let more = if b.charging == Some(true) { ", charging" } else if b.low_power == Some(true) { ", Low Power Mode" } else { "" };
+    Some(format!("{p}%{more}"))
 }
 
 #[cfg(test)]
@@ -321,9 +597,9 @@ mod tests {
     fn list(active: StreamSource, ids: &[u32]) -> WindowList {
         WindowList {
             mac_name: "Mini".into(),
-            windows: ids.iter().map(|&id| WindowInfo { id, title: format!("Doc {id}"), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600 }).collect(),
+            windows: ids.iter().map(|&id| WindowInfo { id, title: format!("Doc {id}"), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600, ..Default::default() }).collect(),
             active,
-            launch_id: None, host_version: None, protocol: None, gestures: None, clipboard: None, key_repeat: None, locked: None, off_console: None,
+            ..Default::default()
         }
     }
 
@@ -520,9 +796,9 @@ mod m8_tests {
     fn list(clipboard: Option<i64>, gestures: Option<i64>) -> WindowList {
         WindowList {
             mac_name: "Mini".into(),
-            windows: vec![WindowInfo { id: 1, title: "Doc".into(), app_name: "Notes".into(), bundle_id: "n".into(), width: 8, height: 6 }],
+            windows: vec![WindowInfo { id: 1, title: "Doc".into(), app_name: "Notes".into(), bundle_id: "n".into(), width: 8, height: 6, ..Default::default() }],
             active: StreamSource::Desktop,
-            launch_id: None, host_version: None, protocol: None, gestures, clipboard, key_repeat: None, locked: None, off_console: None,
+            gestures, clipboard, ..Default::default()
         }
     }
     fn sent(e: Vec<Effect>) -> Vec<Command> {
@@ -533,7 +809,7 @@ mod m8_tests {
     fn the_first_list_subscribes_to_the_clipboard_and_the_menus() {
         let mut c = Controller::new();
         let e = sent(c.on_window_list(0.0, &list(Some(1), Some(1))));
-        assert!(e.iter().any(|c| matches!(c, Command::Clipboard(x) if *x == Clipboard::subscription())));
+        assert!(e.iter().any(|c| matches!(c, Command::Clipboard(x) if *x == Clipboard::subscription(false))));
         assert!(e.iter().any(|c| matches!(c, Command::FetchMenu(f) if f.id.is_none())));
         let again = sent(c.on_window_list(1.0, &list(Some(1), Some(1))));
         assert!(!again.iter().any(|c| matches!(c, Command::Clipboard(_) | Command::FetchMenu(_))), "once");
@@ -554,14 +830,14 @@ mod m8_tests {
     fn copies_travel_both_ways_and_the_switch_stops_them() {
         let mut c = Controller::new();
         c.on_window_list(0.0, &list(Some(1), None));
-        assert!(c.on_local_clipboard(1.0, Some("first")).is_empty(), "the first look is not sent");
-        assert!(matches!(sent(c.on_local_clipboard(1.5, Some("copied"))).as_slice(), [Command::Clipboard(x)] if x.text.as_deref() == Some("copied")));
+        assert!(c.on_local_clipboard(1.0, Some(Clip::Text("first".into()))).is_empty(), "the first look is not sent");
+        assert!(matches!(sent(c.on_local_clipboard(1.5, Some(Clip::Text("copied".into())))).as_slice(), [Command::Clipboard(x)] if x.text.as_deref() == Some("copied")));
         let w = c.on_clipboard(&Clipboard::text("from the Mac").unwrap());
-        assert!(matches!(w.as_slice(), [Effect::WriteClipboard(t)] if t == "from the Mac"));
-        assert!(c.on_local_clipboard(2.0, Some("from the Mac")).is_empty(), "no echo");
-        let stop = sent(c.intent(3.0, UiIntent::SetClipboard(false)));
+        assert!(matches!(w.as_slice(), [Effect::WriteClipboard(Clip::Text(t))] if t == "from the Mac"));
+        assert!(c.on_local_clipboard(2.0, Some(Clip::Text("from the Mac".into()))).is_empty(), "no echo");
+        let stop = sent(c.intent(3.0, UiIntent::Pref(PrefPick::ShareClipboard(false))));
         assert!(matches!(stop.as_slice(), [Command::Clipboard(x)] if x.stop == Some(true)));
-        assert!(c.on_local_clipboard(4.0, Some("later")).is_empty());
+        assert!(c.on_local_clipboard(4.0, Some(Clip::Text("later".into()))).is_empty());
         assert!(c.on_clipboard(&Clipboard::text("x").unwrap()).is_empty());
         assert!(!c.model().clipboard.on);
     }
@@ -570,7 +846,7 @@ mod m8_tests {
     fn the_switch_outlives_a_session() {
         let mut c = Controller::new();
         c.on_window_list(0.0, &list(Some(1), None));
-        c.intent(1.0, UiIntent::SetClipboard(false));
+        c.intent(1.0, UiIntent::Pref(PrefPick::ShareClipboard(false)));
         c.session_ended();
         assert!(!c.model().clipboard.on);
         assert!(sent(c.on_window_list(0.0, &list(Some(1), None))).iter().all(|c| !matches!(c, Command::Clipboard(_))), "off: no subscription");
@@ -600,5 +876,176 @@ mod m8_tests {
         let g = sent(c.intent(1.0, UiIntent::Gesture { name: "swipeUp".into(), fingers: 3 }));
         assert!(matches!(g.as_slice(), [Command::Gesture(g)] if g.gesture == "swipeUp" && g.fingers == Some(3)));
         assert!(sent(c.intent(1.0, UiIntent::Gesture { name: "nonsense".into(), fingers: 3 })).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod new_tests {
+    use super::*;
+    use crate::ledger::state;
+    use sill_proto::{pad, MacBattery, PadState, VirtualDesktopState, WindowInfo};
+
+    fn modern() -> WindowList {
+        let window = |id, min| WindowInfo { id, title: format!("Doc {id}"), app_name: "Notes".into(), bundle_id: "n".into(), minimized: Some(min), ..Default::default() };
+        WindowList {
+            mac_name: "Mini".into(),
+            windows: vec![window(1, false), window(2, true)],
+            active: StreamSource::Desktop,
+            clipboard: Some(2),
+            desktop_displays: Some(3),
+            desktop_display: Some(1),
+            desktop_pick: Some(1),
+            app_dates: Some(1),
+            device_takes: Some(1),
+            stats: Some(1),
+            special_keys: Some(1),
+            gamepads: Some(1),
+            mac_battery: Some(MacBattery { percent: Some(57), charging: Some(true), low_power: None }),
+            ..Default::default()
+        }
+    }
+
+    fn sent(e: Vec<Effect>) -> Vec<Command> {
+        e.into_iter().filter_map(|e| if let Effect::Send(c) = e { Some(c) } else { None }).collect()
+    }
+
+    fn up() -> Controller {
+        let mut c = Controller::new();
+        c.on_window_list(0.0, &modern());
+        c
+    }
+
+    #[test]
+    fn the_desktop_button_steps_or_picks() {
+        let mut c = up();
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Desktop)).as_slice(), [Command::NextDisplay]));
+        c.on_window_list(2.0, &WindowList { active: StreamSource::Window(1), ..modern() });
+        assert!(matches!(sent(c.intent(3.0, UiIntent::Desktop)).as_slice(), [Command::SelectSource(StreamSource::Desktop)]));
+        let mut c = Controller::new();
+        c.on_window_list(0.0, &WindowList { active: StreamSource::Desktop, ..Default::default() });
+        assert!(sent(c.intent(1.0, UiIntent::Desktop)).is_empty(), "one display, streaming already");
+    }
+
+    #[test]
+    fn a_pick_brings_the_window_to_the_desktop_unless_the_switch_or_the_mac_says_no() {
+        let mut c = up();
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Pick(StreamSource::Window(1)))).as_slice(),
+            [Command::BringToDesktop(b)] if b.window == Some(1) && b.app.is_none() && b.fill == Some(true)));
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Launch("n".into()))).as_slice(), [Command::BringToDesktop(b)] if b.app.as_deref() == Some("n")));
+        c.intent(1.0, UiIntent::Pref(PrefPick::BringToDesktop(false)));
+        assert!(matches!(sent(c.intent(2.0, UiIntent::Pick(StreamSource::Window(1)))).as_slice(), [Command::SelectSource(_)]));
+        let mut c = Controller::new();
+        c.on_window_list(0.0, &WindowList { desktop_pick: None, ..modern() });
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Launch("n".into()))).as_slice(), [Command::LaunchApp(_)]));
+    }
+
+    #[test]
+    fn the_macs_old_switch_seeds_ours_once() {
+        let mut c = up();
+        let mut s = state(60, 1);
+        assert!(c.on_settings(0.0, &s).is_empty());
+        s.settings.virtual_desktop_apps = Some(false);
+        assert!(matches!(c.on_settings(0.0, &s).as_slice(), [Effect::SavePrefs]));
+        assert!(!c.prefs.bring_to_desktop);
+        s.settings.virtual_desktop_apps = Some(true);
+        assert!(c.on_settings(0.0, &s).is_empty() && !c.prefs.bring_to_desktop);
+    }
+
+    #[test]
+    fn frame_rates_and_the_virtual_desktop_follow_the_mac() {
+        let mut c = up();
+        let mut s = state(60, 1);
+        c.on_settings(0.0, &s);
+        assert_eq!(c.model().settings.unwrap().frame_rates, [60, 120]);
+        assert!(sent(c.intent(0.0, UiIntent::Setting(SettingPick::FrameRate(30)))).is_empty());
+        assert!(sent(c.intent(0.0, UiIntent::Setting(SettingPick::VirtualDesktop(true)))).is_empty());
+        s.frame_rates = Some(vec![30, 60]);
+        s.settings.virtual_desktop = Some(false);
+        s.settings.fill_picture = Some(false);
+        s.virtual_desktop_state = Some(VirtualDesktopState { available: true, ..Default::default() });
+        c.on_settings(1.0, &s);
+        assert_eq!(c.model().settings.unwrap().frame_rates, [30, 60]);
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Setting(SettingPick::FrameRate(30)))).as_slice(), [Command::ChangeSettings(h)] if h.max_fps == Some(30)));
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Setting(SettingPick::VirtualDesktop(true)))).as_slice(), [Command::ChangeSettings(h)] if h.virtual_desktop == Some(true)));
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Setting(SettingPick::FillPicture(true)))).as_slice(), [Command::ChangeSettings(h)] if h.fill_picture == Some(true)));
+    }
+
+    #[test]
+    fn apps_are_ordered_by_date_with_favorites_first() {
+        let mut c = up();
+        let app = |n: &str| AppInfo { name: n.into(), bundle_id: n.to_lowercase() };
+        c.on_apps(vec![app("C"), app("B"), app("A"), app("N")]);
+        let names = |c: &Controller| c.model().apps.iter().map(|a| a.name.clone()).collect::<String>();
+        assert_eq!(names(&c), "ABCN");
+        assert!(sent(c.intent(0.0, UiIntent::Pref(PrefPick::AppOrder(AppOrder::Used)))).is_empty(), "the list is closed");
+        assert!(matches!(sent(c.intent(0.0, UiIntent::AppsOpen(true))).as_slice(), [Command::AppDates(a)] if a.of == "used"));
+        c.on_app_dates(AppDates { of: "used".into(), dates: [("b".to_string(), 5.0), ("c".to_string(), 9.0)].into(), ..Default::default() });
+        assert_eq!(names(&c), "CBAN");
+        c.intent(0.0, UiIntent::Pref(PrefPick::Favorite("a".into())));
+        assert_eq!(names(&c), "ACBN");
+        let n = c.model().apps.into_iter().find(|a| a.name == "N").unwrap();
+        assert_eq!((n.windows, n.minimized), (2, 1));
+    }
+
+    #[test]
+    fn a_hidden_window_stops_the_picture_and_a_new_session_is_told_again() {
+        let mut c = up();
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Hidden(true))).as_slice(), [Command::Takes(t)] if t.picture == Some(false)));
+        assert!(sent(c.intent(1.0, UiIntent::Hidden(true))).is_empty());
+        c.session_started(true);
+        assert!(sent(c.on_window_list(2.0, &modern())).iter().any(|m| matches!(m, Command::Takes(t) if t.picture == Some(false))));
+        assert!(matches!(sent(c.intent(3.0, UiIntent::Hidden(false))).as_slice(), [Command::Takes(t)] if t.picture.is_none()));
+        // A Mac that does not take it hears nothing.
+        c.session_started(true);
+        c.on_window_list(4.0, &WindowList { device_takes: None, ..modern() });
+        assert!(sent(c.intent(5.0, UiIntent::Hidden(true))).is_empty());
+    }
+
+    #[test]
+    fn stats_are_asked_for_while_the_panel_is_open() {
+        let mut c = up();
+        assert!(matches!(sent(c.intent(1.0, UiIntent::ShowStats(true))).as_slice(), [Command::MacStats(true)]));
+        c.on_mac_stats(MacStats { encoded: Some(58), ..Default::default() });
+        assert_eq!(c.model().mac_stats.unwrap().encoded, Some(58));
+        assert!(matches!(sent(c.intent(2.0, UiIntent::ShowStats(false))).as_slice(), [Command::MacStats(false)]));
+        c.on_mac_stats(MacStats::default());
+        assert!(c.model().mac_stats.is_none(), "one on its way when it closed");
+    }
+
+    #[test]
+    fn a_mac_not_paired_with_gets_no_clipboard() {
+        let mut c = Controller::new();
+        c.session_started(false);
+        assert!(!sent(c.on_window_list(0.0, &modern())).iter().any(|m| matches!(m, Command::Clipboard(_))));
+        assert!(!c.model().clipboard.offered && !c.model().proven);
+    }
+
+    #[test]
+    fn another_users_screen_with_a_view_has_a_line_and_no_cover() {
+        let mut c = up();
+        c.on_window_list(1.0, &WindowList { locked: Some(true), off_console: Some(true), off_console_view: Some(true), ..modern() });
+        let m = c.model();
+        assert!(m.cover.is_none() && m.picture_line.is_some() && m.locked_line.unwrap().starts_with("Another user is on"));
+        assert_eq!(m.battery.as_deref(), Some("57%, charging"));
+    }
+
+    #[test]
+    fn controllers_play_while_the_window_has_the_keyboard() {
+        let mut c = up();
+        c.pads.attach("Xbox");
+        c.pads.read(PadState { held: pad::SOUTH, ..PadState::neutral(0) });
+        assert!(sent(c.poll_pads(1.0)).is_empty(), "off unless turned on");
+        assert!(matches!(sent(c.intent(1.0, UiIntent::Pref(PrefPick::GameControllers(true)))).as_slice(), [Command::PadList(_), Command::PadStates(_)]));
+        assert!(matches!(sent(c.set_active(2.0, false)).as_slice(), [Command::PadStates(s)] if !s.pads[0].holds_anything()));
+        assert!(sent(c.tick(3.0)).is_empty());
+    }
+
+    #[test]
+    fn function_keys_only_to_a_mac_that_takes_them() {
+        let mut c = up();
+        assert!(matches!(sent(c.intent(0.0, UiIntent::SpecialKey("mute"))).as_slice(), [Command::Input(InputEvent::SpecialKey { name, .. })] if name == "mute"));
+        let mut c = Controller::new();
+        c.on_window_list(0.0, &WindowList::default());
+        assert!(sent(c.intent(0.0, UiIntent::SpecialKey("mute"))).is_empty());
     }
 }

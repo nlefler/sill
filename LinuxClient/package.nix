@@ -17,6 +17,7 @@
   libxcursor,
   libxrandr,
   libxi,
+  udev,
 }:
 let
   ignored = [ "target" "result" ];
@@ -35,6 +36,7 @@ let
     libxcursor
     libxrandr
     libxi
+    udev
   ];
 in
 rustPlatform.buildRustPackage {

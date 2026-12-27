@@ -35,8 +35,16 @@ impl Default for SessionConfig {
 pub struct ConnectOptions {
     pub identity: Identity,
     pub pin: PinMode,
-    /// Name in the Hello and in stats ("Linux", the host name…).
+    /// What this device is, in the Hello and in stats ("Linux PC"): never a name, since any Mac hears it.
     pub device: String,
+    /// This computer's own name: goes to a proven Mac only.
+    pub name: Option<String>,
+    /// The pin is a saved Mac's: the key proves it is a Mac this device paired with. What is this device's own (its
+    /// files, its name, its clipboard's subscription) goes to such a Mac alone, and the like is heard from no other,
+    /// whatever a Mac says of itself (iOSClient/MacTrust.swift).
+    pub proven: bool,
+    /// Start on the Virtual Desktop.
+    pub desktop_start: bool,
     pub app_version: String,
     pub build: String,
     pub config: SessionConfig,
@@ -103,7 +111,16 @@ pub enum Event {
     AppList(Vec<AppInfo>),
     CursorShape(CursorShape),
     MacPointer(MacPointer),
-    /// Kind 32 from the Mac: its clipboard text (or a stop it never sends).
+    /// Kind 58: the Mac's side of the stream, once a second.
+    MacStats(MacStats),
+    /// Kind 63: the answer to one ask.
+    AppDates(AppDates),
+    /// Kind 49 and 34, from a proven Mac alone.
+    FileTransfer(FileTransfer),
+    FileChunk(FileChunk),
+    /// Kind 55 type 4.
+    PadStatus(PadStatus),
+    /// Kind 32 from a proven Mac: its clipboard.
     Clipboard(Clipboard),
     /// Kind 24: a top level, or the answer to one fetch or press.
     MacMenu(MacMenu),
@@ -127,8 +144,7 @@ pub enum Command {
     LaunchApp(String),
     WindowCommand(WindowCommand),
     ChangeSettings(HostSettingsChange),
-    /// Rate limited to one per 2 s.
-    /// Kind 32: a subscription (`{}`), a stop or text.
+    /// Kind 32: a subscription, a stop, text or an image. A subscription goes to a proven Mac alone.
     Clipboard(Clipboard),
     /// Kind 27 (no id: the subscription to the top level).
     FetchMenu(FetchMenu),
@@ -136,6 +152,23 @@ pub enum Command {
     PressMenu(PressMenuItem),
     /// Kind 28.
     Gesture(TrackpadGesture),
+    /// Kind 47: the Desktop's next stop.
+    NextDisplay,
+    /// Kind 54.
+    BringToDesktop(BringToDesktop),
+    /// Kind 58: subscribe, or stop.
+    MacStats(bool),
+    /// Kind 63.
+    AppDates(AppDatesAsk),
+    /// Kind 65.
+    Takes(DeviceTakes),
+    /// Kinds 49 and 34, to a proven Mac alone.
+    FileTransfer(FileTransfer),
+    FileChunk(FileChunk),
+    /// Kind 55.
+    PadStates(PadStates),
+    PadList(PadList),
+    /// Rate limited to one per 2 s.
     RequestKeyframe,
     Raw(Message),
 }
@@ -146,11 +179,42 @@ pub struct SessionHandle {
     stop: Arc<watch::Sender<bool>>,
     keyframes: Arc<Mutex<KeyframeLimiter>>,
     start: Instant,
+    proven: bool,
+    extra: Arc<Mutex<StatsExtra>>,
+}
+
+/// What a stats report carries besides the second's own counts; the app keeps it up to date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsExtra {
+    pub recording: bool,
+    pub shown: Option<i64>,
+    pub screen_hz: Option<i64>,
+    pub overtaken: Option<i64>,
+}
+
+/// Whether a clipboard message only subscribes (or stops): neither text nor an image.
+fn subscribes(c: &Clipboard) -> bool {
+    c.text.is_none() && c.image.is_none()
 }
 
 impl SessionHandle {
-    /// Queue a command; `false` when it was dropped (rate limit, unholdable viewport, closed session).
+    /// Whether the Mac at the other end is one this device paired with.
+    pub fn proven(&self) -> bool {
+        self.proven
+    }
+
+    pub fn set_stats_extra(&self, x: StatsExtra) {
+        *self.extra.lock().unwrap() = x;
+    }
+
+    /// Queue a command; `false` when it was dropped (rate limit, unholdable viewport, closed session, or this
+    /// device's own content for a Mac that is not proven).
     pub fn send(&self, c: Command) -> bool {
+        match &c {
+            Command::FileTransfer(_) | Command::FileChunk(_) if !self.proven => return false,
+            Command::Clipboard(c) if !self.proven && subscribes(c) => return false,
+            _ => {}
+        }
         let msg = match c {
             Command::Input(e) => Message::client(Kind::Input, encode_json(&e)),
             Command::SelectSource(s) => Message::client(Kind::SelectSource, encode_json(&s)),
@@ -165,6 +229,22 @@ impl SessionHandle {
             Command::FetchMenu(f) => Message::client(Kind::FetchMenu, encode_json(&f)),
             Command::PressMenu(p) => Message::client(Kind::PressMenuItem, encode_json(&p)),
             Command::Gesture(g) => Message::client(Kind::Gesture, encode_json(&g)),
+            Command::NextDisplay => Message::client(Kind::NextDisplay, vec![]),
+            Command::BringToDesktop(b) if b.is_valid() => Message::client(Kind::BringToDesktop, encode_json(&b)),
+            Command::BringToDesktop(_) => return false,
+            Command::MacStats(on) => Message::client(Kind::MacStats, encode_json(&StatsAsk { stop: (!on).then_some(true) })),
+            Command::AppDates(a) => Message::client(Kind::AppDates, encode_json(&a)),
+            Command::Takes(t) => Message::client(Kind::DeviceTakes, encode_json(&t)),
+            Command::FileTransfer(t) => match t.payload() {
+                Some(p) => Message::client(Kind::FileTransfer, p),
+                None => return false,
+            },
+            Command::FileChunk(c) => Message::client(Kind::FileChunk, c.encode()),
+            Command::PadStates(s) => match s.encode() {
+                Some(p) => Message::client(Kind::Gamepad, p),
+                None => return false,
+            },
+            Command::PadList(l) => Message::client(Kind::Gamepad, l.encode()),
             Command::RequestKeyframe => {
                 if !self.keyframes.lock().unwrap().allow(self.start.elapsed().as_secs_f64()) {
                     return false;
@@ -221,6 +301,24 @@ pub async fn connect_tls(
     Ok((stream, fp))
 }
 
+/// What this device says of itself: each generation only for what the client does.
+fn hello(opts: &ConnectOptions) -> Hello {
+    Hello {
+        app_version: Some(opts.app_version.clone()),
+        build: Some(opts.build.clone()),
+        protocol: Some(PROTOCOL),
+        device: Some(opts.device.clone()),
+        stats: Some(1),
+        off_console_view: Some(1),
+        files: opts.proven.then_some(1),
+        name: opts.name.clone().filter(|_| opts.proven),
+        desktop_pick: Some(1),
+        desktop_start: opts.desktop_start.then_some(1),
+        gamepads: Some(1),
+        connection_test: None,
+    }
+}
+
 pub async fn connect(addr: (&str, u16), opts: ConnectOptions) -> Result<Session, ConnectError> {
     let (stream, fp) =
         connect_tls(addr, &opts.identity, Alpn::Session, opts.pin.clone(), opts.config.connect_timeout).await?;
@@ -229,16 +327,10 @@ pub async fn connect(addr: (&str, u16), opts: ConnectOptions) -> Result<Session,
     let (stop, stop_rx) = watch::channel(false);
     let stop = Arc::new(stop);
     let start = Instant::now();
-    let handle = SessionHandle { tx, stop: stop.clone(), keyframes: Arc::default(), start };
+    let handle = SessionHandle { tx, stop: stop.clone(), keyframes: Arc::default(), start, proven: opts.proven, extra: Arc::default() };
 
     // Hello is queued before anything else can be: it is the first message on the wire.
-    let hello = Hello {
-        app_version: Some(opts.app_version.clone()),
-        build: Some(opts.build.clone()),
-        protocol: Some(PROTOCOL),
-        device: Some(opts.device.clone()),
-        audio: None,
-    };
+    let hello = hello(&opts);
     let _ = handle.tx.send(Message::client(Kind::Hello, encode_json(&hello)).serialize());
 
     tokio::spawn(writer(wr, wrx, stop_rx.clone()));
@@ -268,8 +360,12 @@ fn wall_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// What a message becomes as an event; `None` for ones only liveness cares about.
-fn to_event(m: Message, mac_fp: &Fingerprint) -> Option<Event> {
+/// What a message becomes as an event; `None` for ones only liveness cares about, and for a proven Mac's kinds
+/// from one that is not.
+fn to_event(m: Message, mac_fp: &Fingerprint, proven: bool) -> Option<Event> {
+    if !proven && matches!(m.kind, Kind::Clipboard | Kind::FileTransfer | Kind::FileChunk) {
+        return None;
+    }
     let bad = |k| Some(Event::Unknown(k));
     Some(match m.kind {
         Kind::WindowList => json_event(&m, Event::WindowList),
@@ -281,6 +377,27 @@ fn to_event(m: Message, mac_fp: &Fingerprint) -> Option<Event> {
         Kind::MacPointer => json_event(&m, Event::MacPointer),
         Kind::Clipboard => json_event(&m, Event::Clipboard),
         Kind::MacMenu => json_event(&m, Event::MacMenu),
+        Kind::MacStats => match MacStats::read(&m.payload) {
+            Some(s) => Event::MacStats(s),
+            None => return bad(m.kind),
+        },
+        Kind::AppDates => match AppDates::read(&m.payload) {
+            Some(d) => Event::AppDates(d),
+            None => return bad(m.kind),
+        },
+        Kind::FileTransfer => match FileTransfer::read(&m.payload) {
+            Some(t) => Event::FileTransfer(t),
+            None => return bad(m.kind),
+        },
+        Kind::FileChunk => match FileChunk::decode(&m.payload) {
+            Some(c) => Event::FileChunk(c),
+            None => return bad(m.kind),
+        },
+        // Types 1 to 3 are not a host's, or a later generation's: skipped.
+        Kind::Gamepad => match PadStatus::decode(&m.payload) {
+            Some(s) => Event::PadStatus(s),
+            None => return bad(m.kind),
+        },
         Kind::AppList => json_event(&m, Event::AppList),
         Kind::ParameterSets => match ParameterSets::decode(&m.payload) {
             Some(p) => Event::ParameterSets(p),
@@ -299,7 +416,8 @@ fn to_event(m: Message, mac_fp: &Fingerprint) -> Option<Event> {
             Some(c) => Event::CursorShape(c),
             None => return bad(m.kind),
         },
-        Kind::Tick | Kind::Pong | Kind::Goodbye => return None,
+        // The standard shapes' names (kind 50) come before their pictures (kind 14), which this client draws.
+        Kind::Tick | Kind::Pong | Kind::Goodbye | Kind::CursorKind => return None,
         k => Event::Unknown(k),
     })
 }
@@ -372,7 +490,7 @@ async fn run<R: tokio::io::AsyncRead + Unpin>(
                         }
                         _ => {}
                     }
-                    if let Some(ev) = to_event(m, &mac_fp) {
+                    if let Some(ev) = to_event(m, &mac_fp, opts.proven) {
                         if etx.send(ev).await.is_err() { return CloseReason::Local }
                     }
                 }
@@ -382,7 +500,11 @@ async fn run<R: tokio::io::AsyncRead + Unpin>(
             }
             _ = stats.tick() => {
                 if let Some(w) = window.worst_rtt_s() { last_worst_rtt = w; }
-                let s = window.close(&opts.device);
+                let mut s = window.close(&opts.device);
+                let x = *handle.extra.lock().unwrap();
+                s.recording = x.recording.then_some(true);
+                s.name = opts.name.clone().filter(|_| opts.proven);
+                (s.shown, s.screen_hz, s.overtaken) = (x.shown, x.screen_hz, x.overtaken);
                 let _ = handle.tx.send(Message::client(Kind::ClientStats, encode_json(&s)).serialize());
             }
             _ = live.tick() => {

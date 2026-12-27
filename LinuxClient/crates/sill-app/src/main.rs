@@ -91,9 +91,10 @@ fn main() {
     if args.headless {
         let opts = headless::Options { frames: args.exit_after.unwrap(), timeout: Duration::from_secs(30), pref: args.pref, panel: (1280, 720), render: true };
         match headless::run(&rt, args.target.clone().expect("--headless needs --connect or --mock"), opts) {
-            Ok((rep, _host)) => {
+            Ok((mut rep, _host)) => {
+                let image = rep.image.take(); // not in the printed line: millions of numbers
                 println!("{rep:?}");
-                if let (Some(p), Some((size, img))) = (&args.dump, &rep.image) {
+                if let (Some(p), Some((size, img))) = (&args.dump, &image) {
                     if let Err(e) = sill_app::app::write_png(p, *size, img) {
                         eprintln!("sill: {e}");
                     }
@@ -149,12 +150,15 @@ fn main() {
         }
     };
     let c = client::start_with(rt.handle(), session, link, args.pref, ui, false);
+    sill_app::pads::spawn(c.cmds.clone());
     let mut app = App::new(c, Options { hud: args.hud, exit_after: args.exit_after, dump: args.dump, title: label });
-    if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("sill: {e}");
-        std::process::exit(1);
-    }
-    if let Some(e) = app.error() {
+    let ran = event_loop.run_app(&mut app).map_err(|e| e.to_string());
+    let error = ran.err().or(app.error().map(|e| e.to_string()));
+    drop(app);
+    // The hub goes with its runtime, and a recording with the hub: its file is closed before the process ends.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    sill_app::record::wait_closed(Duration::from_secs(5));
+    if let Some(e) = error {
         eprintln!("sill: {e}");
         std::process::exit(1);
     }

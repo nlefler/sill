@@ -6,7 +6,7 @@
 //! broadcasts never clear a pick, an answer clears exactly the picks carrying its token (4); a cleared
 //! pick that differs from the answer's settings was refused (5); an unanswered pick goes back after the
 //! timeout (6); reset on tear-down (7); a field the Mac did not report is never sent (9); Direct
-//! Wireless is never sent on a session the Mac says is not paired (10).
+//! Wireless and the Virtual Desktop are never sent on a session the Mac says is not paired (10).
 
 use sill_proto::{HostSettingsChange, HostSettingsState, StreamSettings};
 use std::collections::HashMap;
@@ -21,6 +21,8 @@ pub enum Field {
     VirtualDisplay,
     DirectWireless,
     SendAudio,
+    VirtualDesktop,
+    FillPicture,
 }
 
 static TOKEN: AtomicI64 = AtomicI64::new(0);
@@ -44,6 +46,8 @@ pub fn fields(c: &HostSettingsChange) -> Vec<Field> {
     if c.virtual_display.is_some() { f.push(Field::VirtualDisplay) }
     if c.direct_wireless.is_some() { f.push(Field::DirectWireless) }
     if c.send_audio.is_some() { f.push(Field::SendAudio) }
+    if c.virtual_desktop.is_some() { f.push(Field::VirtualDesktop) }
+    if c.fill_picture.is_some() { f.push(Field::FillPicture) }
     f
 }
 
@@ -57,6 +61,8 @@ pub fn only(c: &HostSettingsChange, field: Field) -> HostSettingsChange {
         Field::VirtualDisplay => o.virtual_display = c.virtual_display,
         Field::DirectWireless => o.direct_wireless = c.direct_wireless,
         Field::SendAudio => o.send_audio = c.send_audio,
+        Field::VirtualDesktop => o.virtual_desktop = c.virtual_desktop,
+        Field::FillPicture => o.fill_picture = c.fill_picture,
     }
     o
 }
@@ -75,6 +81,8 @@ pub fn applied(c: &HostSettingsChange, s: &StreamSettings) -> StreamSettings {
     if let Some(v) = c.virtual_display { r.virtual_display = v }
     if let Some(v) = c.direct_wireless { r.direct_wireless = Some(v) }
     if let Some(v) = c.send_audio { r.send_audio = Some(v) }
+    if let Some(v) = c.virtual_desktop { r.virtual_desktop = Some(v) }
+    if let Some(v) = c.fill_picture { r.fill_picture = Some(v) }
     r
 }
 
@@ -86,6 +94,8 @@ fn adding(base: &mut HostSettingsChange, o: &HostSettingsChange) {
     base.virtual_display = o.virtual_display.or(base.virtual_display);
     base.direct_wireless = o.direct_wireless.or(base.direct_wireless);
     base.send_audio = o.send_audio.or(base.send_audio);
+    base.virtual_desktop = o.virtual_desktop.or(base.virtual_desktop);
+    base.fill_picture = o.fill_picture.or(base.fill_picture);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +147,9 @@ impl Ledger {
         for field in fields(change) {
             if field == Field::DirectWireless && shown.direct_wireless.is_none() { continue }
             if field == Field::SendAudio && shown.send_audio.is_none() { continue }
-            if field == Field::DirectWireless && !takes_dw { continue }
+            if field == Field::VirtualDesktop && shown.virtual_desktop.is_none() { continue }
+            if field == Field::FillPicture && shown.fill_picture.is_none() { continue }
+            if matches!(field, Field::DirectWireless | Field::VirtualDesktop) && !takes_dw { continue }
             let single = only(change, field);
             if applied(&single, &shown) == shown { continue }
             self.pending.insert(field, Entry { change: single.clone(), token, sent_at: now });
@@ -188,17 +200,9 @@ impl Ledger {
 #[cfg(test)]
 pub(crate) fn state(max_fps: i64, bitrate: i64) -> HostSettingsState {
     HostSettingsState {
-        settings: StreamSettings { max_fps, bitrate, capture_scale: 2.0, prioritize_speed: false, virtual_display: false, direct_wireless: None, send_audio: None },
-        persistent: false,
+        settings: StreamSettings { max_fps, bitrate, capture_scale: 2.0, ..Default::default() },
         virtual_display_available: true,
-        virtual_display_note: None,
-        software_encoder: false,
-        stream: None,
-        answering: None,
-        away: None,
-        link: None,
-        audio_note: None,
-        session_paired: None,
+        ..Default::default()
     }
 }
 
@@ -294,6 +298,14 @@ mod tests {
         l.receive(&s);
         let c = HostSettingsChange { direct_wireless: Some(true), ..Default::default() };
         assert!(l.pick(&c, 2, 0.0).is_none(), "rule 10");
+        // The Virtual Desktop follows both rules; Fill the Picture is any device's.
+        let c = HostSettingsChange { virtual_desktop: Some(true), fill_picture: Some(true), ..Default::default() };
+        assert!(l.pick(&c, 3, 0.0).is_none(), "not reported");
+        s.settings.virtual_desktop = Some(false);
+        s.settings.fill_picture = Some(false);
+        l.receive(&s);
+        let out = l.pick(&c, 4, 0.0).unwrap();
+        assert_eq!((out.virtual_desktop, out.fill_picture), (None, Some(true)));
     }
 
     #[test]

@@ -95,8 +95,7 @@ impl StatsCollector {
             device: device.to_string(),
             frame_age_max_ms: Some(age_max),
             rtt_max_ms: Some(rtt_max),
-            audio_behind_ms: None,
-            audio_late: None,
+            ..Default::default()
         }
     }
 }

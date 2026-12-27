@@ -6,11 +6,11 @@ use crate::hud;
 use crate::renderer::Renderer;
 use crate::seam::{AppCommand, UiEvent};
 use crate::ui::Gui;
-use sill_ui_state::Model;
-use sill_input::{moves_pointer, Button, Delta, InputConfig, InputEngine, Phase};
+use sill_ui_state::{Model, UiIntent};
+use sill_input::{moves_pointer, Button, Delta, InputConfig, InputEngine, Phase, Typing};
 use sill_media::Panel;
 use sill_net::Command;
-use sill_proto::{InputEvent, StreamSource};
+use sill_proto::{special_keys, InputEvent, StreamSource};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -56,12 +56,20 @@ pub struct App {
     repaint_at: Option<Instant>,
     shown_title: String,
     exit_error: Option<String>,
+    /// Files dropped on the window, one event each: sent together.
+    dropped: Vec<std::path::PathBuf>,
+    /// The stats panel (or the overlay) was open when the Mac was last told.
+    stats_told: bool,
+    apps_told: bool,
+    /// Full screen as last asked of the window system, and as last seen: its own changes are taken over.
+    full_asked: bool,
+    full_seen: bool,
 }
 
 impl App {
     pub fn new(client: Client, opts: Options) -> App {
         let hud_on = opts.hud;
-        App { client, opts, s: None, pointer: None, input: InputEngine::new(InputConfig::default()), hud_on, hud_at: None, presented: 0, model: Model::default(), area: None, video_drag: false, repaint_at: None, shown_title: String::new(), exit_error: None }
+        App { client, opts, s: None, pointer: None, input: InputEngine::new(InputConfig::default()), hud_on, hud_at: None, presented: 0, model: Model::default(), area: None, video_drag: false, repaint_at: None, shown_title: String::new(), exit_error: None, dropped: vec![], stats_told: false, apps_told: false, full_asked: false, full_seen: false }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -77,7 +85,11 @@ impl App {
         self.input.set_origin(ox, oy);
         let hz = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|m| m as f64 / 1000.0);
         let _ = self.client.cmds.send(AppCommand::Panel {
-            panel: Panel { width_px: w.round().max(1.0) as u32, height_px: h.round().max(1.0) as u32, scale_factor: s.window.scale_factor() },
+            panel: Panel {
+                width_px: w.round().max(1.0) as u32, height_px: h.round().max(1.0) as u32, scale_factor: s.window.scale_factor(),
+                room_px: Some((size.width.max(1), size.height.max(1))),
+                screen_px: s.window.current_monitor().map(|m| m.size()).filter(|m| m.width > 0 && m.height > 0).map(|m| (m.width, m.height)),
+            },
             refresh_hz: hz,
         });
     }
@@ -133,13 +145,16 @@ impl App {
         let snap = self.client.stats.lock().unwrap().snapshot(now);
         let size = s.renderer.video_size().map_or("-".to_string(), |(w, h)| format!("{w}x{h}"));
         let pair = |v: Option<(i64, i64)>| v.map_or("-".into(), |(m, x)| format!("{m}/{x}"));
-        let lines = vec![
+        let mut lines = vec![
             format!("decoder: {}", self.client.info.get()),
             format!("gpu: {}  present: {:?}", s.gpu.info.name, s.config.present_mode),
             format!("video {size}  fps {} (decoded {})", snap.presented_fps, snap.decoded_fps),
             format!("frame age {} ms  rtt {} ms", pair(snap.frame_age_ms), pair(snap.rtt_ms)),
             format!("decode {} ms  dropped {}/s", snap.decode_ms_avg.map_or("-".into(), |d| format!("{d:.1}")), snap.dropped_per_s),
         ];
+        if let Some(m) = &self.model.mac_stats {
+            lines.extend(crate::ui::mac_stats_lines(m));
+        }
         s.renderer.set_hud(Some(hud::render_text(&lines, 2)));
         self.hud_at = Some(Instant::now());
     }
@@ -165,9 +180,24 @@ impl App {
         let ppp = out.pixels_per_point as f64;
         let area = Some((out.area[0] as f64 * ppp, out.area[1] as f64 * ppp, out.area[2] as f64 * ppp, out.area[3] as f64 * ppp)).filter(|a| a.2 > 0.0 && a.3 > 0.0);
         let intents = out.intents.clone();
+        let (fullscreen, stats, apps) = (s.gui.local.fullscreen, s.gui.local.stats_open || self.hud_on, s.gui.local.apps_open);
+        let seen = s.window.fullscreen().is_some();
+        if fullscreen != self.full_asked {
+            self.full_asked = fullscreen;
+            s.window.set_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+        } else if seen != self.full_seen {
+            (s.gui.local.fullscreen, self.full_asked) = (seen, seen);
+        }
+        self.full_seen = seen;
         self.repaint_at = (out.repaint_after < Duration::from_secs(3600)).then(|| Instant::now() + out.repaint_after);
         self.set_area(area);
         self.set_title();
+        if stats != std::mem::replace(&mut self.stats_told, stats) {
+            let _ = self.client.cmds.send(AppCommand::Intent(UiIntent::ShowStats(stats)));
+        }
+        if apps != std::mem::replace(&mut self.apps_told, apps) {
+            let _ = self.client.cmds.send(AppCommand::Intent(UiIntent::AppsOpen(apps)));
+        }
         for i in intents {
             let _ = self.client.cmds.send(AppCommand::Intent(i));
         }
@@ -311,7 +341,8 @@ impl ApplicationHandler<UiEvent> for App {
             }
             UiEvent::WindowList(l) => {
                 let streaming = input_live(&l);
-                let ups = self.input.set_host(streaming, l.host_repeats_keys());
+                let generation = l.key_repeat.unwrap_or(0);
+                let ups = self.input.set_typing(Typing { streaming, host_repeats: l.host_repeats_keys(), generation, pinch: l.pinch.unwrap_or(0) >= 1 });
                 self.send_input(ups);
             }
             UiEvent::Closed(_) => {
@@ -323,6 +354,10 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.dropped.is_empty() {
+            let files = std::mem::take(&mut self.dropped);
+            let _ = self.client.cmds.send(AppCommand::Intent(UiIntent::SendFiles(files)));
+        }
         let now = self.now();
         let evs = self.input.poll(now);
         self.send_input(evs);
@@ -379,6 +414,7 @@ impl ApplicationHandler<UiEvent> for App {
             }
             WindowEvent::Occluded(o) => {
                 let _ = self.client.cmds.send(AppCommand::Active(!o));
+                let _ = self.client.cmds.send(AppCommand::Intent(UiIntent::Hidden(o)));
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat && event.logical_key == Key::Named(NamedKey::F3) =>
@@ -391,6 +427,21 @@ impl ApplicationHandler<UiEvent> for App {
                     }
             }
             WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::F3) => {}
+            WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::F11) => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let Some(s) = self.s.as_mut() {
+                        s.gui.local.fullscreen = !s.gui.local.fullscreen;
+                        s.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if live && special_key(&event.logical_key).is_some() => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    let key = special_key(&event.logical_key).unwrap();
+                    let _ = self.client.cmds.send(AppCommand::Intent(UiIntent::SpecialKey(key)));
+                }
+            }
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -465,6 +516,22 @@ fn input_live(l: &sill_proto::WindowList) -> bool {
     l.active != StreamSource::None || l.locked.unwrap_or(false)
 }
 
+/// A keyboard's media and brightness keys, as the Mac's function row names them.
+fn special_key(k: &Key) -> Option<&'static str> {
+    let Key::Named(k) = k else { return None };
+    Some(match k {
+        NamedKey::BrightnessDown => special_keys::BRIGHTNESS_DOWN,
+        NamedKey::BrightnessUp => special_keys::BRIGHTNESS_UP,
+        NamedKey::MediaTrackPrevious | NamedKey::MediaRewind => special_keys::REWIND,
+        NamedKey::MediaPlayPause | NamedKey::MediaPlay | NamedKey::MediaPause => special_keys::PLAY_PAUSE,
+        NamedKey::MediaTrackNext | NamedKey::MediaFastForward => special_keys::FAST_FORWARD,
+        NamedKey::AudioVolumeMute => special_keys::MUTE,
+        NamedKey::AudioVolumeDown => special_keys::VOLUME_DOWN,
+        NamedKey::AudioVolumeUp => special_keys::VOLUME_UP,
+        _ => return None,
+    })
+}
+
 fn is_tab(logical: &Key, physical: PhysicalKey) -> bool {
     *logical == Key::Named(NamedKey::Tab) || physical == PhysicalKey::Code(KeyCode::Tab)
 }
@@ -494,7 +561,7 @@ mod tab_tests {
 mod input_live_tests {
     use super::*;
     fn list(active: StreamSource, locked: Option<bool>, off: Option<bool>) -> sill_proto::WindowList {
-        sill_proto::WindowList { mac_name: "M".into(), windows: vec![], active, launch_id: None, host_version: None, protocol: None, gestures: None, clipboard: None, key_repeat: None, locked, off_console: off }
+        sill_proto::WindowList { mac_name: "M".into(), active, locked, off_console: off, ..Default::default() }
     }
     #[test]
     fn a_locked_screen_takes_input_but_another_user_does_not() {

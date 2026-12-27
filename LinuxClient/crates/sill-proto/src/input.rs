@@ -26,6 +26,28 @@ pub enum ScrollPhase {
     MomentumEnded,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PinchPhase {
+    Began,
+    Changed,
+    Ended,
+}
+
+/// The keys of an Apple keyboard's function row (SpecialKey.swift), by the names the wire has.
+pub mod special_keys {
+    pub const BRIGHTNESS_DOWN: &str = "brightnessDown";
+    pub const BRIGHTNESS_UP: &str = "brightnessUp";
+    pub const MISSION_CONTROL: &str = "missionControl";
+    pub const SPOTLIGHT: &str = "spotlight";
+    pub const REWIND: &str = "rewind";
+    pub const PLAY_PAUSE: &str = "playPause";
+    pub const FAST_FORWARD: &str = "fastForward";
+    pub const MUTE: &str = "mute";
+    pub const VOLUME_DOWN: &str = "volumeDown";
+    pub const VOLUME_UP: &str = "volumeUp";
+}
+
 /// Modifier bits as CGEventFlags / UIKeyModifierFlags have them.
 pub mod modifiers {
     pub const SHIFT: u64 = 0x2_0000;
@@ -47,9 +69,14 @@ pub enum InputEvent {
     Scroll { x: f64, y: f64, dx: f64, dy: f64 },
     /// Text typed (an input method's commit). "\n", "\t" and "\u{8}" arrive as keys on the host.
     Text(String),
-    ScrollGesture { phase: ScrollPhase, x: f64, y: f64 },
+    /// `reversed` on a begin whose deltas this device turned around (Reverse Scrolling).
+    ScrollGesture { phase: ScrollPhase, x: f64, y: f64, reversed: Option<bool> },
     /// A key by USB HID usage with [`modifiers`] bits.
     Key { hid_usage: u16, down: bool, modifiers: u64 },
+    /// A pinch: `amount` is the change of the scale since the last event. Only to a host that says `pinch`.
+    Magnify { phase: PinchPhase, x: f64, y: f64, amount: f64 },
+    /// One press of a function row's icon key ([`special_keys`]). Only to a host that says `specialKeys`.
+    SpecialKey { name: String, modifiers: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +107,23 @@ struct GestureArgs {
     phase: ScrollPhase,
     x: f64,
     y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reversed: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MagnifyArgs {
+    #[serde(rename = "_0")]
+    phase: PinchPhase,
+    x: f64,
+    y: f64,
+    amount: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpecialKeyArgs {
+    name: String,
+    modifiers: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +146,10 @@ struct InputRepr {
     scroll_gesture: Option<GestureArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<KeyArgs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    magnify: Option<MagnifyArgs>,
+    #[serde(rename = "specialKey", default, skip_serializing_if = "Option::is_none")]
+    special_key: Option<SpecialKeyArgs>,
 }
 
 impl From<InputEvent> for InputRepr {
@@ -111,7 +159,9 @@ impl From<InputEvent> for InputRepr {
             InputEvent::Pointer { action, x, y } => r.pointer = Some(PointerArgs { action, x, y }),
             InputEvent::Scroll { x, y, dx, dy } => r.scroll = Some(ScrollArgs { x, y, dx, dy }),
             InputEvent::Text(text) => r.text = Some(TextArgs { text }),
-            InputEvent::ScrollGesture { phase, x, y } => r.scroll_gesture = Some(GestureArgs { phase, x, y }),
+            InputEvent::ScrollGesture { phase, x, y, reversed } => r.scroll_gesture = Some(GestureArgs { phase, x, y, reversed }),
+            InputEvent::Magnify { phase, x, y, amount } => r.magnify = Some(MagnifyArgs { phase, x, y, amount }),
+            InputEvent::SpecialKey { name, modifiers } => r.special_key = Some(SpecialKeyArgs { name, modifiers }),
             InputEvent::Key { hid_usage, down, modifiers } => {
                 r.key = Some(KeyArgs { hid_usage, down, modifiers })
             }
@@ -123,14 +173,30 @@ impl From<InputEvent> for InputRepr {
 impl TryFrom<InputRepr> for InputEvent {
     type Error = &'static str;
     fn try_from(r: InputRepr) -> Result<InputEvent, &'static str> {
-        match (r.pointer, r.scroll, r.text, r.scroll_gesture, r.key) {
-            (Some(p), None, None, None, None) => Ok(InputEvent::Pointer { action: p.action, x: p.x, y: p.y }),
-            (None, Some(s), None, None, None) => Ok(InputEvent::Scroll { x: s.x, y: s.y, dx: s.dx, dy: s.dy }),
-            (None, None, Some(t), None, None) => Ok(InputEvent::Text(t.text)),
-            (None, None, None, Some(g), None) => Ok(InputEvent::ScrollGesture { phase: g.phase, x: g.x, y: g.y }),
-            (None, None, None, None, Some(k)) => {
-                Ok(InputEvent::Key { hid_usage: k.hid_usage, down: k.down, modifiers: k.modifiers })
-            }
+        let mut found = vec![];
+        if let Some(p) = r.pointer {
+            found.push(InputEvent::Pointer { action: p.action, x: p.x, y: p.y });
+        }
+        if let Some(s) = r.scroll {
+            found.push(InputEvent::Scroll { x: s.x, y: s.y, dx: s.dx, dy: s.dy });
+        }
+        if let Some(t) = r.text {
+            found.push(InputEvent::Text(t.text));
+        }
+        if let Some(g) = r.scroll_gesture {
+            found.push(InputEvent::ScrollGesture { phase: g.phase, x: g.x, y: g.y, reversed: g.reversed });
+        }
+        if let Some(k) = r.key {
+            found.push(InputEvent::Key { hid_usage: k.hid_usage, down: k.down, modifiers: k.modifiers });
+        }
+        if let Some(m) = r.magnify {
+            found.push(InputEvent::Magnify { phase: m.phase, x: m.x, y: m.y, amount: m.amount });
+        }
+        if let Some(s) = r.special_key {
+            found.push(InputEvent::SpecialKey { name: s.name, modifiers: s.modifiers });
+        }
+        match found.pop() {
+            Some(e) if found.is_empty() => Ok(e),
             _ => Err("an InputEvent has exactly one case"),
         }
     }

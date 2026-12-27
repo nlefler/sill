@@ -29,7 +29,7 @@ fn every_known_kind_round_trips_its_number() {
         }
     }
     // 29 to 31 and 33 to 42 are free (pull request #66's), and are unknown here.
-    for raw in [29u8, 30, 31, 33, 40, 42, 45, 255] {
+    for raw in [29u8, 30, 31, 33, 35, 40, 42, 52, 53, 59, 66, 255] {
         assert_eq!(Kind::from_u8(raw), Kind::Unknown, "{raw}");
     }
     assert_eq!(Kind::from_u8(43), Kind::Audio);
@@ -139,7 +139,7 @@ fn input_events_use_the_shapes_sillclient_sends() {
     assert_eq!(v(&encode_json(&e)), json!({"pointer": {"_0": "leftDown", "x": 0.25, "y": 0.75}}));
     let e = InputEvent::Key { hid_usage: 44, down: true, modifiers: modifiers::COMMAND };
     assert_eq!(v(&encode_json(&e)), json!({"key": {"hidUsage": 44, "down": true, "modifiers": 1048576}}));
-    let e = InputEvent::ScrollGesture { phase: ScrollPhase::MomentumBegan, x: 0.5, y: 0.5 };
+    let e = InputEvent::ScrollGesture { phase: ScrollPhase::MomentumBegan, x: 0.5, y: 0.5, reversed: None };
     assert_eq!(v(&encode_json(&e)), json!({"scrollGesture": {"_0": "momentumBegan", "x": 0.5, "y": 0.5}}));
     let e = InputEvent::Scroll { x: 0.1, y: 0.2, dx: 0.0, dy: -0.01 };
     assert_eq!(v(&encode_json(&e)), json!({"scroll": {"x": 0.1, "y": 0.2, "dx": 0.0, "dy": -0.01}}));
@@ -180,31 +180,31 @@ fn window_list_reads_old_and_new_hosts() {
 }
 
 #[test]
-fn hello_leaves_audio_out() {
-    let h = Hello { app_version: Some("0.1.0".into()), build: Some("1".into()), protocol: Some(PROTOCOL), device: Some("Linux".into()), audio: None };
+fn hello_says_only_what_is_set() {
+    let h = Hello { app_version: Some("0.1.0".into()), build: Some("1".into()), protocol: Some(PROTOCOL), device: Some("Linux".into()), ..Default::default() };
     assert_eq!(v(&encode_json(&h)), json!({"appVersion": "0.1.0", "build": "1", "protocol": 1, "device": "Linux"}));
     assert_eq!(decode_json::<Hello>(b"{}"), Some(Hello::default()));
 }
 
 #[test]
 fn viewport_bounds() {
-    let ok = Viewport { width: 1280.0, height: 800.0, scale: Some(1.5), local_cursor: None, fps: Some(60) };
+    let ok = Viewport { width: 1280.0, height: 800.0, scale: Some(1.5), local_cursor: None, fps: Some(60), ..Default::default() };
     assert_eq!(ViewportBounds::refusal(&ok), None);
-    let bad = Viewport { width: 1e300, height: 0.5, scale: Some(1e-300), local_cursor: None, fps: None };
+    let bad = Viewport { width: 1e300, height: 0.5, scale: Some(1e-300), local_cursor: None, fps: None, ..Default::default() };
     assert_eq!(
         ViewportBounds::refusal(&bad).unwrap(),
         "width 1e+300 (1 to 16384 points), height 0.5 (1 to 16384 points), scale 1e-300 (0.25 to 4)"
     );
-    let nan = Viewport { width: f64::NAN, height: 10.0, scale: None, local_cursor: None, fps: None };
+    let nan = Viewport { width: f64::NAN, height: 10.0, scale: None, local_cursor: None, fps: None, ..Default::default() };
     assert_eq!(ViewportBounds::refusal(&nan).unwrap(), "width nan (1 to 16384 points)");
-    let neg = Viewport { width: -1.0, height: 16385.0, scale: None, local_cursor: None, fps: None };
+    let neg = Viewport { width: -1.0, height: 16385.0, scale: None, local_cursor: None, fps: None, ..Default::default() };
     assert_eq!(ViewportBounds::refusal(&neg).unwrap(), "width -1 (1 to 16384 points), height 16385 (1 to 16384 points)");
     for (w, h) in [(0.0, 10.0), (-1.0, 10.0), (f64::NAN, 10.0), (10.0, f64::INFINITY)] {
-        assert_eq!(ViewportBounds::held(&Viewport { width: w, height: h, scale: None, local_cursor: None, fps: None }), None);
+        assert_eq!(ViewportBounds::held(&Viewport { width: w, height: h, scale: None, local_cursor: None, fps: None, ..Default::default() }), None);
     }
-    let held = ViewportBounds::held(&Viewport { width: 99999.0, height: 0.2, scale: Some(9.0), local_cursor: None, fps: Some(120) }).unwrap();
+    let held = ViewportBounds::held(&Viewport { width: 99999.0, height: 0.2, scale: Some(9.0), local_cursor: None, fps: Some(120), ..Default::default() }).unwrap();
     assert_eq!((held.width, held.height, held.scale, held.fps), (16384.0, 1.0, Some(4.0), Some(120)));
-    let held = ViewportBounds::held(&Viewport { width: 10.0, height: 10.0, scale: Some(-1.0), local_cursor: None, fps: None }).unwrap();
+    let held = ViewportBounds::held(&Viewport { width: 10.0, height: 10.0, scale: Some(-1.0), local_cursor: None, fps: None, ..Default::default() }).unwrap();
     assert_eq!(held.scale, None);
     assert_eq!(ViewportBounds::refusal(&held), None);
 }
@@ -274,6 +274,117 @@ fn goodbye_and_mac_info() {
 
 #[test]
 fn client_stats_keys() {
-    let s = ClientStats { fps: 60, frame_age_ms: 9, rtt_ms: 7, device: "Linux".into(), frame_age_max_ms: Some(24), rtt_max_ms: None, audio_behind_ms: None, audio_late: None };
+    let s = ClientStats { fps: 60, frame_age_ms: 9, rtt_ms: 7, device: "Linux".into(), frame_age_max_ms: Some(24), rtt_max_ms: None, ..Default::default() };
     assert_eq!(v(&encode_json(&s)), json!({"fps": 60, "frameAgeMs": 9, "rttMs": 7, "device": "Linux", "frameAgeMaxMs": 24}));
+}
+
+#[test]
+fn a_time_that_is_none_counts_as_zero() {
+    for t in [f64::NAN, f64::INFINITY, -1e12, 1e300] {
+        assert_eq!(Header::parse(&Message::new(Kind::Frame, t, true, vec![]).serialize()).unwrap().timestamp, 0.0, "{t}");
+    }
+    assert_eq!(Header::parse(&Message::new(Kind::Frame, 1.8e9, true, vec![]).serialize()).unwrap().timestamp, 1.8e9);
+}
+
+#[test]
+fn only_the_clipboard_may_be_larger_than_other_messages() {
+    for d in [Direction::HostToClient, Direction::ClientToHost] {
+        assert_eq!(d.cap(Kind::Clipboard), MAX_CLIPBOARD_PAYLOAD);
+    }
+    assert_eq!(Direction::HostToClient.cap(Kind::FileChunk), MAX_OTHER_HOST_PAYLOAD);
+    assert_eq!(Direction::ClientToHost.cap(Kind::FileChunk), MAX_CLIENT_PAYLOAD);
+}
+
+#[test]
+fn a_cursor_no_screen_has_is_dropped() {
+    let mk = |hotspot, size| CursorShape::decode(&CursorShape { hotspot, size, png: vec![1] }.encode());
+    assert!(mk((0.0, 0.0), (2048.0, 1.0)).is_some());
+    for (h, s) in [((0.0, 0.0), (2049.0, 1.0)), ((0.0, 0.0), (0.0, 1.0)), ((0.0, 0.0), (f32::NAN, 1.0)), ((-3000.0, 0.0), (1.0, 1.0)), ((f32::NAN, 0.0), (1.0, 1.0))] {
+        assert!(mk(h, s).is_none(), "{h:?} {s:?}");
+    }
+}
+
+#[test]
+fn window_list_reads_the_new_fields() {
+    let l: WindowList = decode_json(br#"{"macName":"Mac","windows":[{"id":5,"title":"t","appName":"A","bundleID":"b.c","width":8,"height":6,"fullScreen":true,"minimized":false}],"active":{"desktop":{}},"desktopDisplays":3,"desktopDisplay":2,"desktopDisplayNames":["A","B","C"],"desktopVirtual":3,"desktopReturns":true,"offConsoleView":true,"lockOnSills":true,"files":2,"desktopPick":1,"desktopStart":1,"appDates":1,"deviceTakes":1,"macBattery":{"percent":57,"charging":true},"gamepads":1,"stats":1,"specialKeys":1,"pinch":1,"recordings":1,"nativeTouch":1}"#).unwrap();
+    assert_eq!((l.windows[0].full_screen, l.windows[0].minimized), (Some(true), Some(false)));
+    assert_eq!((l.desktop_displays, l.desktop_display, l.desktop_virtual, l.desktop_returns), (Some(3), Some(2), Some(3), Some(true)));
+    assert_eq!(l.mac_battery, Some(MacBattery { percent: Some(57), charging: Some(true), low_power: None }));
+    assert_eq!((l.files, l.desktop_pick, l.app_dates, l.device_takes, l.special_keys), (Some(2), Some(1), Some(1), Some(1), Some(1)));
+}
+
+#[test]
+fn new_input_shapes() {
+    let e = InputEvent::Magnify { phase: PinchPhase::Began, x: 0.5, y: 0.25, amount: 0.1 };
+    assert_eq!(v(&encode_json(&e)), json!({"magnify": {"_0": "began", "x": 0.5, "y": 0.25, "amount": 0.1}}));
+    let e = InputEvent::SpecialKey { name: special_keys::VOLUME_UP.into(), modifiers: 0 };
+    assert_eq!(v(&encode_json(&e)), json!({"specialKey": {"name": "volumeUp", "modifiers": 0}}));
+    assert_eq!(decode_json::<InputEvent>(&encode_json(&e)), Some(e));
+    let e = InputEvent::ScrollGesture { phase: ScrollPhase::Began, x: 0.5, y: 0.5, reversed: Some(true) };
+    assert_eq!(v(&encode_json(&e)), json!({"scrollGesture": {"_0": "began", "x": 0.5, "y": 0.5, "reversed": true}}));
+    assert_eq!(decode_json::<InputEvent>(br#"{"text":{"_0":"a"},"specialKey":{"name":"mute","modifiers":0}}"#), None);
+}
+
+#[test]
+fn small_messages() {
+    assert_eq!(encode_json(&DeviceTakes::picture(true)), b"{}");
+    assert_eq!(encode_json(&DeviceTakes::picture(false)), br#"{"picture":false}"#);
+    assert_eq!(encode_json(&StatsAsk::default()), b"{}");
+    let s = MacStats::read(br#"{"macOS":"27.2.1","encodeMs":3.4,"heldBy":"display","linkMbps":1000,"later":1}"#).unwrap();
+    assert_eq!((s.mac_os.as_deref(), s.encode_ms, s.held_by.as_deref(), s.link_mbps), (Some("27.2.1"), Some(3.4), Some("display"), Some(1000)));
+    assert!(MacStats::read(&vec![b' '; MacStats::MAX_PAYLOAD + 1]).is_none());
+    assert_eq!(v(&encode_json(&BringToDesktop { window: Some(7), app: None, fill: Some(true) })), json!({"window": 7, "fill": true}));
+    assert!(!BringToDesktop::default().is_valid() && !BringToDesktop { window: Some(1), app: Some("a".into()), fill: None }.is_valid());
+    let d = AppDates::read(br#"{"of":"used","dates":{"a":1.8e9,"b":-1,"c":1e300}}"#).unwrap();
+    assert_eq!(d.dates.keys().collect::<Vec<_>>(), ["a"]);
+    assert!(AppDates::read(br#"{"of":"size","dates":{}}"#).is_none());
+    let vd = VirtualDesktopState { size: Some("1218x800@2".into()), ..Default::default() };
+    assert_eq!(vd.points(), Some((1218, 800)));
+    assert_eq!(VirtualDesktopState { size: Some("big".into()), ..Default::default() }.points(), None);
+}
+
+#[test]
+fn screens_and_rooms_are_held() {
+    let screen = ViewportScreen { pixel_width: 2560, pixel_height: 1440, scale: 1.0, phone: None, hz: Some(5000) };
+    let vp = Viewport { width: 100.0, height: 100.0, room: Some(ViewportRoom { width: 99999.0, height: 5.0 }), screen: Some(screen), ..Default::default() };
+    let h = ViewportBounds::held(&vp).unwrap();
+    assert_eq!(h.room, Some(ViewportRoom { width: 16384.0, height: 5.0 }));
+    assert_eq!(h.screen.unwrap().hz, None);
+    assert_eq!(v(&encode_json(&h.screen.unwrap())), json!({"pixelWidth": 2560, "pixelHeight": 1440, "scale": 1.0}));
+    assert!(ViewportScreen { scale: 0.5, ..screen }.held().is_none());
+    assert!(ViewportBounds::refusal(&vp).unwrap().starts_with("room width 99999"));
+}
+
+#[test]
+fn file_messages() {
+    let c = FileChunk { id: 7, total: 10, offset: 4, bytes: vec![1, 2, 3] };
+    let b = c.encode();
+    assert_eq!(b.len(), 25);
+    assert_eq!(FileChunk::decode(&b), Some(c.clone()));
+    // A name is read past.
+    let mut named = b[..4].to_vec();
+    named.extend_from_slice(&[0, 2, b'h', b'i']);
+    named.extend_from_slice(&b[6..]);
+    assert_eq!(FileChunk::decode(&named), Some(c));
+    assert_eq!(FileChunk::decode(&b[..21]), None);
+    let o = FileTransfer::offer(9, vec![OfferedFile { id: 1, name: "a.txt".into(), size: 3, kind: None }], Some(DropPoint { x: 0.5, y: 0.5 }));
+    assert_eq!(v(&o.payload().unwrap()), json!({"op": "offer", "transfer": 9, "files": [{"id": 1, "name": "a.txt", "size": 3}], "drop": {"x": 0.5, "y": 0.5}}));
+    assert_eq!(FileTransfer::read(br#"{"op":"somethingNew","steps":[1]}"#).unwrap().op, "somethingNew");
+}
+
+#[test]
+fn pad_messages() {
+    let p = PadState { slot: 2, held: pad::SOUTH | 1 << 30, tapped: pad::UP, lx: -32767, ly: 5, rx: 0, ry: 0, lt: 65535, rt: 1 };
+    let b = PadStates { seq: 258, pads: vec![p] }.encode().unwrap();
+    assert_eq!(b.len(), 25);
+    assert_eq!(&b[..5], &[1, 1, 2, 1, 2]);
+    assert_eq!(PadStates::decode(&b).unwrap().pads[0], PadState { held: pad::SOUTH, ..p }, "reserved bits go as 0");
+    assert!(PadStates::decode(&b[..24]).is_none());
+    assert!(PadStates { seq: 0, pads: vec![p, p] }.encode().is_none(), "a slot twice");
+    assert!(PadStates { seq: 0, pads: vec![] }.encode().is_none());
+    assert!(p.holds_anything() && !PadState { lx: 3277, ..PadState::neutral(0) }.holds_anything());
+    assert_eq!((PadState::axis(-1.0), PadState::axis(f64::NAN), PadState::trigger(1.0)), (-32767, 0, 65535));
+    let s = PadStatus::decode(b"\x04{\"state\":\"on\",\"players\":[{\"slot\":0,\"player\":1}]}").unwrap();
+    assert_eq!((s.state.as_deref(), s.players.unwrap()[0].player), (Some("on"), Some(1)));
+    assert_eq!(PadList::default().encode(), b"\x02{}");
 }

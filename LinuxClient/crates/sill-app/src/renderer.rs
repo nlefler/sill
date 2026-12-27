@@ -430,7 +430,7 @@ impl Renderer {
         drop(data);
         buf.unmap();
         if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
-            for p in out.chunks_exact_mut(4) {
+            for p in out.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
             }
         }

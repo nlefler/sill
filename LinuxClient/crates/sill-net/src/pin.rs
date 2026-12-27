@@ -27,6 +27,7 @@ pub fn hex(fp: &Fingerprint) -> String {
 }
 
 pub fn provider() -> std::sync::Arc<CryptoProvider> {
+    #[allow(deprecated)] // the note is about post-quantum key exchange, which no Mac of Sill's offers
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
 }
 

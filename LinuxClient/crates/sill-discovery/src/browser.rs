@@ -2,7 +2,7 @@
 //! the table of rows with added/updated/removed events, and the supervisor that makes a failed browser
 //! again after 1, 2, 4, 8, 16, then 30 s.
 
-use crate::policy::{browser_backoff, HomeDoor, Row, TXT_DOOR, TXT_TAG};
+use crate::policy::{browser_backoff, HomeDoor, Row, TXT_DOOR, TXT_ETHERNET, TXT_TAG, TXT_VERSION};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -124,9 +124,11 @@ pub fn instance_name(fullname: &str, full_type: &str) -> String {
 fn row_of(info: &mdns_sd::ServiceInfo, full_type: &str) -> Row {
     let door = HomeDoor::from_txt(info.get_property(TXT_DOOR).map(|p| p.val().and_then(|v| std::str::from_utf8(v).ok())));
     let tag = info.get_property(TXT_TAG).map(|p| p.val_str().to_string());
+    let version = info.get_property(TXT_VERSION).and_then(|p| crate::policy::shown_version(p.val_str()));
+    let ethernet = info.get_property(TXT_ETHERNET).map(|p| p.val_str().to_string());
     let mut addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
     addrs.sort();
-    Row { name: instance_name(info.get_fullname(), full_type), addrs, port: info.get_port(), tag, door }
+    Row { name: instance_name(info.get_fullname(), full_type), addrs, port: info.get_port(), tag, door, version, ethernet }
 }
 
 impl Browser for MdnsBrowser {
@@ -210,7 +212,7 @@ mod tests {
     use super::*;
 
     fn row(n: &str, port: u16) -> Row {
-        Row { name: n.into(), addrs: vec![], port, tag: None, door: HomeDoor::Open }
+        Row { name: n.into(), addrs: vec![], port, tag: None, door: HomeDoor::Open, version: None, ethernet: None }
     }
 
     #[test]

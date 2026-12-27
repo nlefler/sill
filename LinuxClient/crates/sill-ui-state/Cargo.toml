@@ -8,4 +8,6 @@ version.workspace = true
 [dependencies]
 sill-proto.workspace = true
 sill-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

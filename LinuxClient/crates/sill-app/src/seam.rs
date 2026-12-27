@@ -9,6 +9,7 @@ use sill_proto::WindowList;
 use std::sync::Arc;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a few at a time, never stored
 pub enum UiEvent {
     /// A decoded picture is in the [`crate::pipeline::FrameSlot`].
     FrameReady,
@@ -27,11 +28,14 @@ pub enum UiEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a few at a time, never stored
 pub enum AppCommand {
     /// The window's drawable area changed (or the monitor's refresh rate did).
     Panel { panel: Panel, refresh_hz: Option<f64> },
     /// The window became visible/focused or not (keyframe recovery asks only while active).
     Active(bool),
+    /// A game controller of this computer.
+    Pad(crate::pads::PadInput),
     /// Anything else the session takes: input (M6), source picks, settings (M7).
     Session(Command),
     /// A window intent (a pick, a launch, a setting, pairing...), handled by the controller or the hub.

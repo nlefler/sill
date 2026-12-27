@@ -9,6 +9,7 @@ use sill_mockhost::{MockConfig, MockHost, MockVideo};
 use sill_net::identity::{self, Identity};
 use sill_net::saved::SavedMacs;
 use sill_net::{ConnectOptions, PinMode, Session, SessionConfig};
+use sill_ui_state::Prefs;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -33,12 +34,18 @@ fn device_name() -> String {
     std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "Linux".into())
 }
 
-pub fn connect_options(identity: Identity, device: &str, pin: PinMode, config: SessionConfig) -> ConnectOptions {
-    ConnectOptions { identity, pin, device: device.into(), app_version: env!("CARGO_PKG_VERSION").into(), build: "1".into(), config }
+/// What this device is, to any Mac. Its name goes to a Mac it paired with alone.
+const DEVICE: &str = "Linux PC";
+
+/// `name`: this computer's own. A pin is always a saved Mac's (or the mock's), so a pinned session is a proven one.
+pub fn connect_options(identity: Identity, name: &str, pin: PinMode, config: SessionConfig) -> ConnectOptions {
+    let proven = matches!(pin, PinMode::Pinned(_));
+    ConnectOptions { identity, pin, device: DEVICE.into(), name: Some(name.into()), proven, desktop_start: false, app_version: env!("CARGO_PKG_VERSION").into(), build: "1".into(), config }
 }
 
 fn options(identity: Identity, pin: PinMode) -> ConnectOptions {
-    connect_options(identity, &device_name(), pin, SessionConfig::default())
+    let prefs = Prefs::default_path().map(|p| Prefs::load(&p)).unwrap_or_default();
+    ConnectOptions { desktop_start: prefs.start_on_virtual, ..connect_options(identity, &device_name(), pin, SessionConfig::default()) }
 }
 
 pub fn device_name_pub() -> String {
@@ -71,6 +78,7 @@ pub fn mock_cursor_payload() -> Vec<u8> {
 
 pub async fn start_mock(corrupt_frame: Option<usize>) -> Result<(MockHost, Identity), String> {
     // TEST ONLY: `SILL_MOCK_CLIP=file.hevc` (Annex B) streams that clip, `SILL_MOCK_FPS` sets its rate.
+    // `SILL_MOCK_OLD=1` plays a Mac from before the newer messages.
     let c = match std::env::var("SILL_MOCK_CLIP") {
         Ok(p) => clip::parse_annex_b(&std::fs::read(&p).map_err(|e| format!("SILL_MOCK_CLIP {p}: {e}"))?)?,
         Err(_) => clip::embedded_720p(),
@@ -83,7 +91,7 @@ pub async fn start_mock(corrupt_frame: Option<usize>) -> Result<(MockHost, Ident
         corrupt_frame,
         cursor_payload: Some(mock_cursor_payload()),
     };
-    let host = MockHost::start(MockConfig { video: Some(video), ..Default::default() }).await.map_err(|e| e.to_string())?;
+    let host = MockHost::start(MockConfig { video: Some(video), modern: std::env::var_os("SILL_MOCK_OLD").is_none(), ..Default::default() }).await.map_err(|e| e.to_string())?;
     let id = Identity::generate_in_memory()?;
     Ok((host, id))
 }
@@ -156,5 +164,8 @@ pub fn real_link(current: Option<String>) -> Result<control::Link, String> {
         session_config: SessionConfig::default(),
         pair_rounds: None,
         current,
+        prefs: Prefs::default_path(),
+        files: crate::files::default_folder(),
+        recordings: crate::record::default_folder(),
     })
 }

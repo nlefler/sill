@@ -28,8 +28,12 @@ sill-ui-state.workspace = true
 egui = "0.32"
 egui-winit = { version = "0.32", default-features = false, features = ["wayland", "x11"] }
 egui-wgpu = { version = "0.32", default-features = false }
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
+gilrs = "0.11"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rustix = { version = "1", features = ["fs"] }
+ring.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde.workspace = true

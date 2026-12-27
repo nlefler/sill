@@ -6,19 +6,25 @@
 pub mod auto_desktop;
 pub mod clipboard;
 pub mod controller;
+pub mod desktop;
+pub mod files;
 pub mod gestures;
 pub mod ledger;
 pub mod locked;
 pub mod menus;
 pub mod model;
+pub mod pads;
+pub mod prefs;
 pub mod switcher;
 
 pub use auto_desktop::{AutoDesktop, Watched};
 pub use controller::{Controller, Effect};
-pub use clipboard::ClipboardSync;
+pub use clipboard::{Clip, ClipboardSync};
 pub use gestures::GestureGate;
 pub use menus::{MenuState, MenuView};
 pub use ledger::{Field, Ledger};
 pub use locked::{LockedMac, Shade, Why};
 pub use model::*;
+pub use pads::{PadSend, Pads};
+pub use prefs::{AppOrder, PrefPick, Prefs};
 pub use switcher::{Switcher, ThumbCache};

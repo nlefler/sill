@@ -489,6 +489,7 @@ pub fn conclude(
         recognition_key: recognition,
         remote_port,
         addresses,
+        remembered: vec![],
         paired_at: now,
         last_connected_at: None,
         info_issued_at: 0.0,

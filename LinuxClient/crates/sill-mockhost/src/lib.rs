@@ -4,6 +4,8 @@
 //! settings, Mac info, parameter sets, a few frames), echoes pings, and can be told to send a goodbye,
 //! raw bytes (unknown kinds, oversized headers) or to fall silent.
 
+pub mod modern;
+
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
@@ -37,6 +39,8 @@ pub struct MockConfig {
     pub macinfo_tamper: bool,
     /// Stream a looping clip after the client picks a source (kind 6), and answer kind 44.
     pub video: Option<MockVideo>,
+    /// Say and do what a Mac of today does (desktop stops, files, controllers, stats…); `false` is a Mac from before.
+    pub modern: bool,
 }
 
 /// A clip as the host sends it: kind 0, then kind 1 frames at `fps`, looping.
@@ -85,7 +89,7 @@ impl MockPairing {
 
 impl Default for MockConfig {
     fn default() -> Self {
-        MockConfig { require_client_pin: None, identity: None, alpns: vec![b"sill/1".to_vec()], frames: 3, pairing: None, macinfo_signer: None, macinfo_tamper: false, video: None }
+        MockConfig { require_client_pin: None, identity: None, alpns: vec![b"sill/1".to_vec()], frames: 3, pairing: None, macinfo_signer: None, macinfo_tamper: false, video: None, modern: false }
     }
 }
 
@@ -140,10 +144,10 @@ impl ClientCertVerifier for AnyClient {
     }
 }
 
-fn opening(frames: usize, info: SignedMacInfo, video: bool) -> Vec<Message> {
+fn opening(frames: usize, info: SignedMacInfo, video: bool, modern: Option<&modern::Mac>) -> Vec<Message> {
     let list = WindowList {
         mac_name: "Mock Mac".into(),
-        windows: vec![WindowInfo { id: 7, title: "Notes".into(), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600 }],
+        windows: vec![WindowInfo { id: 7, title: "Notes".into(), app_name: "Notes".into(), bundle_id: "com.apple.Notes".into(), width: 800, height: 600, ..Default::default() }],
         active: if video { StreamSource::None } else { StreamSource::Desktop },
         launch_id: Some("mock-launch".into()),
         host_version: Some("0.6.0".into()),
@@ -151,24 +155,20 @@ fn opening(frames: usize, info: SignedMacInfo, video: bool) -> Vec<Message> {
         gestures: Some(1),
         clipboard: Some(1),
         key_repeat: Some(1),
-        locked: None,
-        off_console: None,
+        ..Default::default()
     };
     let settings = HostSettingsState {
         settings: StreamSettings {
             max_fps: 60, bitrate: 15_000_000, capture_scale: 2.0, prioritize_speed: false, virtual_display: false,
-            direct_wireless: None, send_audio: None,
+            ..Default::default()
         },
-        persistent: false,
-        virtual_display_available: false,
-        virtual_display_note: None,
         software_encoder: true,
-        stream: None,
-        answering: None,
-        away: None,
-        link: None,
-        audio_note: None,
         session_paired: Some(true),
+        ..Default::default()
+    };
+    let (list, settings) = match modern {
+        Some(m) => (m.list.clone(), m.settings.clone()),
+        None => (list, settings),
     };
     let mut v = vec![
         Message::new(Kind::WindowList, 0.0, false, encode_json(&list)),
@@ -213,6 +213,7 @@ impl MockHost {
         let sh = shared.clone();
         let frames = cfg.frames;
         let video = cfg.video.clone();
+        let modern = cfg.modern;
         let info = macinfo_for(&identity, &cfg);
         *shared.pairing.lock().unwrap() = PairState { tries_left: cfg.pairing.as_ref().map_or(0, |p| p.max_tries), closed: None };
         let pairing = cfg.pairing.clone().map(|p| (p, identity.fingerprint));
@@ -228,7 +229,7 @@ impl MockHost {
                                     serve_pairing(tls, sh, p, fp).await;
                                 }
                             } else {
-                                serve(tls, sh, frames, info, video).await
+                                serve(tls, sh, frames, info, video, modern).await
                             }
                         }
                         Err(_) => {
@@ -300,7 +301,8 @@ impl MockHost {
     }
 }
 
-async fn serve(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, sh: Arc<Shared>, frames: usize, info: SignedMacInfo, video: Option<MockVideo>) {
+async fn serve(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, sh: Arc<Shared>, frames: usize, info: SignedMacInfo, video: Option<MockVideo>, modern: bool) {
+    let mut mac = modern.then(|| modern::Mac::new(video.is_some()));
     let (mut rd, mut wr) = tokio::io::split(tls);
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     *sh.out.lock().unwrap() = Some(tx.clone());
@@ -334,7 +336,12 @@ async fn serve(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, sh: 
             }
             if m.kind == Kind::Hello && !hello_seen {
                 hello_seen = true;
-                for o in opening(frames, info.clone(), video.is_some()) {
+                for o in opening(frames, info.clone(), video.is_some(), mac.as_ref()) {
+                    let _ = tx.send(o.serialize());
+                }
+            }
+            if let Some(mac) = &mut mac {
+                for o in mac.answer(&m) {
                     let _ = tx.send(o.serialize());
                 }
             }

@@ -112,8 +112,12 @@ const MAX_ICONS: usize = 512;
 
 impl Switcher {
     pub fn on_list(&mut self, l: &WindowList) {
-        self.mac_name = l.mac_name.clone();
+        self.mac_name = sill_net::safetext::label(&l.mac_name, 64);
         self.windows = l.windows.clone();
+        for w in &mut self.windows {
+            w.title = sill_net::safetext::label(&w.title, 256);
+            w.app_name = sill_net::safetext::label(&w.app_name, 64);
+        }
         self.active = Some(l.active);
         self.locked = LockedMac::why(l);
         let ids: Vec<u32> = l.windows.iter().map(|w| w.id).collect();
@@ -150,6 +154,9 @@ impl Switcher {
 
     pub fn on_apps(&mut self, apps: Vec<AppInfo>) {
         self.apps = apps;
+        for a in &mut self.apps {
+            a.name = sill_net::safetext::label(&a.name, 64);
+        }
         self.apps.sort_by_key(|a| a.name.to_lowercase());
     }
 
@@ -198,11 +205,11 @@ mod tests {
     }
 
     fn win(id: u32, title: &str) -> WindowInfo {
-        WindowInfo { id, title: title.into(), app_name: "App".into(), bundle_id: "b.app".into(), width: 800, height: 600 }
+        WindowInfo { id, title: title.into(), app_name: "App".into(), bundle_id: "b.app".into(), width: 800, height: 600, ..Default::default() }
     }
 
     fn list(ids: &[u32], active: StreamSource) -> WindowList {
-        WindowList { mac_name: "Mini".into(), windows: ids.iter().map(|&i| win(i, &format!("w{i}"))).collect(), active, launch_id: None, host_version: None, protocol: None, gestures: None, clipboard: None, key_repeat: None, locked: None, off_console: None }
+        WindowList { mac_name: "Mini".into(), windows: ids.iter().map(|&i| win(i, &format!("w{i}"))).collect(), active, ..Default::default() }
     }
 
     #[test]

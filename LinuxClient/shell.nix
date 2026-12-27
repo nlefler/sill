@@ -5,6 +5,7 @@ pkgs.mkShell {
   buildInputs = with pkgs; [
     openssl ffmpeg-full libva libva-utils intel-media-driver vulkan-loader vulkan-tools
     wayland libxkbcommon libx11 libxcursor libxi libxrandr
+    udev # game controllers (gilrs)
   ];
   LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
   BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include -isystem ${pkgs.llvmPackages.libclang.lib}/lib/clang/${pkgs.lib.versions.major pkgs.llvmPackages.libclang.version}/include";

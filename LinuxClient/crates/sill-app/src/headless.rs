@@ -59,7 +59,7 @@ pub fn drive(client: &Client, rx: std::sync::mpsc::Receiver<UiEvent>, opts: &Opt
         }
     }
     let _ = client.cmds.send(AppCommand::Panel {
-        panel: Panel { width_px: opts.panel.0, height_px: opts.panel.1, scale_factor: 1.0 },
+        panel: Panel::new(opts.panel.0, opts.panel.1, 1.0),
         refresh_hz: Some(60.0),
     });
     let mut pointer = None;

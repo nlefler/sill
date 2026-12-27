@@ -3,9 +3,20 @@
 //! is on, a stop when the switch goes off; text goes to the Mac when the local clipboard changes (the
 //! first look only records what is there, as the host never sends what was on the clipboard when the
 //! first device subscribed); the Mac's text is written locally and recorded as seen, so the next look
-//! never sends it back.
+//! never sends it back. An image travels as text does, as a PNG or JPEG, while Include Images is on and the Mac says
+//! generation 2.
 
+use sill_net::b64;
 use sill_proto::Clipboard;
+use std::sync::Arc;
+
+/// What a clipboard holds, as far as Sill carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clip {
+    Text(String),
+    /// A PNG or JPEG file's bytes.
+    Image(Arc<Vec<u8>>),
+}
 
 /// The host rates subscriptions and texts at 4 a second per connection.
 pub const PER_SECOND: usize = 4;
@@ -14,7 +25,7 @@ pub const LOOK_INTERVAL: f64 = 0.25;
 
 /// `ClipboardPolicy.hostTakes`.
 pub fn host_takes(host_clipboard: Option<i64>) -> bool {
-    host_clipboard.unwrap_or(0) >= Clipboard::GENERATION
+    host_clipboard.unwrap_or(0) >= Clipboard::TEXT_GENERATION
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,16 +62,48 @@ pub fn admits(arrivals: &[f64], now: f64) -> (bool, Vec<f64>) {
 #[derive(Debug)]
 pub struct ClipboardSync {
     switch_on: bool,
+    images_on: bool,
+    /// Away from home: a smaller image at most.
+    away: bool,
     host: Option<i64>,
     subscribed: bool,
-    /// The local clipboard text as last looked at; `None` before the first look.
-    observed: Option<Option<String>>,
+    /// The subscription named images.
+    with_images: bool,
+    /// The local clipboard as last looked at; `None` before the first look.
+    observed: Option<Option<Clip>>,
     arrivals: Vec<f64>,
 }
 
 impl ClipboardSync {
     pub fn new(switch_on: bool) -> ClipboardSync {
-        ClipboardSync { switch_on, host: None, subscribed: false, observed: None, arrivals: vec![] }
+        ClipboardSync { switch_on, images_on: false, away: false, host: None, subscribed: false, with_images: false, observed: None, arrivals: vec![] }
+    }
+
+    pub fn images_on(&self) -> bool {
+        self.images_on
+    }
+
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+    }
+
+    /// The Mac takes images (the panel shows Include Images).
+    pub fn offers_images(&self) -> bool {
+        self.host.unwrap_or(0) >= Clipboard::IMAGE_GENERATION
+    }
+
+    /// The most bytes an image may have now, while images are carried.
+    pub fn image_cap(&self) -> Option<usize> {
+        (self.looking() && self.with_images).then_some(if self.away { Clipboard::AWAY_IMAGE_BYTES } else { Clipboard::MAX_IMAGE_BYTES })
+    }
+
+    /// The Include Images switch: a change subscribes anew.
+    pub fn set_images(&mut self, now: f64, on: bool) -> Option<Clipboard> {
+        self.images_on = on;
+        if self.subscribed && self.with_images != (on && self.offers_images()) {
+            self.subscribed = false;
+        }
+        self.subscription_message(now)
     }
 
     pub fn switch_on(&self) -> bool {
@@ -90,7 +133,8 @@ impl ClipboardSync {
                     return None;
                 }
                 self.observed = None; // what is there now is not sent
-                Some(Clipboard::subscription())
+                self.with_images = self.images_on && self.offers_images();
+                Some(Clipboard::subscription(self.with_images))
             }
             Subscription::Stop => Some(Clipboard::stopping()),
             Subscription::None => None,
@@ -109,13 +153,19 @@ impl ClipboardSync {
         self.subscription_message(now)
     }
 
-    /// A look at the local clipboard (`None`: no text on it). Returns the message to send when the
-    /// text is new, valid (non-empty, at most 256 KB) and the rate admits it.
+    /// [`on_local_clip`](Self::on_local_clip) for text.
     pub fn on_local(&mut self, now: f64, text: Option<&str>) -> Option<Clipboard> {
+        self.on_local_clip(now, text.map(|t| Clip::Text(t.to_string())))
+    }
+
+    /// A look at the local clipboard (`None`: nothing Sill carries on it). Returns the message to send when the
+    /// text is new, valid (non-empty, at most 256 KB) and the rate admits it.
+    pub fn on_local_clip(&mut self, now: f64, clip: Option<Clip>) -> Option<Clipboard> {
         if !self.looking() {
             return None;
         }
-        let cur = text.map(str::to_string);
+        // An image while images are not carried is nothing to look at.
+        let cur = clip.filter(|c| self.with_images || matches!(c, Clip::Text(_)));
         match &self.observed {
             None => {
                 self.observed = Some(cur);
@@ -124,12 +174,16 @@ impl ClipboardSync {
             Some(seen) if *seen == cur => return None,
             _ => {}
         }
-        let Some(t) = cur.as_deref() else {
-            self.observed = Some(cur);
-            return None;
+        let msg = match &cur {
+            None => None,
+            Some(Clip::Text(t)) => Clipboard::text(t),
+            Some(Clip::Image(b)) => self
+                .image_cap()
+                .filter(|cap| Clipboard::takes_image(b, *cap))
+                .map(|_| Clipboard { image: Some(b64::std_encode(b)), ..Default::default() }),
         };
-        let Some(msg) = Clipboard::text(t) else {
-            // Empty or too long: never sent, and not looked at again until it changes.
+        let Some(msg) = msg else {
+            // Nothing, empty or too long: never sent, and not looked at again until it changes.
             self.observed = Some(cur);
             return None;
         };
@@ -142,15 +196,20 @@ impl ClipboardSync {
         Some(msg)
     }
 
-    /// The Mac's kind 32. `Some(text)` to write to the local clipboard (`ClipboardPolicy.deviceWrites`).
-    pub fn on_host_text(&mut self, clip: &Clipboard) -> Option<String> {
+    /// The Mac's kind 32: what to write to the local clipboard (`ClipboardPolicy.deviceWrites`).
+    pub fn on_host_clip(&mut self, clip: &Clipboard) -> Option<Clip> {
         if !self.switch_on || !host_takes(self.host) || !self.subscribed {
             return None;
         }
-        let text = clip.text.as_deref().filter(|t| !t.is_empty() && t.len() <= Clipboard::MAX_TEXT_BYTES)?;
+        let text = clip.text.as_deref().filter(|t| !t.is_empty() && t.len() <= Clipboard::MAX_TEXT_BYTES).map(|t| Clip::Text(t.to_string()));
+        let image = || {
+            let b = b64::std_decode(clip.image.as_deref().filter(|_| self.with_images)?)?;
+            Clipboard::takes_image(&b, Clipboard::MAX_IMAGE_BYTES).then(|| Clip::Image(Arc::new(b)))
+        };
+        let got = text.or_else(image)?;
         // Recorded as seen: the next look finds it and sends nothing.
-        self.observed = Some(Some(text.to_string()));
-        Some(text.to_string())
+        self.observed = Some(Some(got.clone()));
+        Some(got)
     }
 }
 
@@ -178,12 +237,12 @@ mod tests {
     fn subscribes_once_and_stops_when_the_switch_goes_off() {
         let mut c = ClipboardSync::new(true);
         assert!(c.on_host_list(0.0, None).is_none(), "a Mac without the clipboard");
-        assert_eq!(c.on_host_list(0.0, Some(1)), Some(Clipboard::subscription()));
+        assert_eq!(c.on_host_list(0.0, Some(1)), Some(Clipboard::subscription(false)));
         assert!(c.on_host_list(1.0, Some(1)).is_none(), "every list says it; one subscription");
         assert_eq!(c.set_switch(2.0, false), Some(Clipboard::stopping()));
         assert!(!c.looking());
         assert!(c.set_switch(2.1, false).is_none());
-        assert_eq!(c.set_switch(3.0, true), Some(Clipboard::subscription()));
+        assert_eq!(c.set_switch(3.0, true), Some(Clipboard::subscription(false)));
     }
 
     #[test]
@@ -191,8 +250,8 @@ mod tests {
         let mut c = ClipboardSync::new(false);
         assert!(c.on_host_list(0.0, Some(1)).is_none());
         assert!(c.on_local(0.0, Some("x")).is_none());
-        assert!(c.on_host_text(&Clipboard::text("y").unwrap()).is_none());
-        assert_eq!(c.set_switch(1.0, true), Some(Clipboard::subscription()));
+        assert!(c.on_host_clip(&Clipboard::text("y").unwrap()).is_none());
+        assert_eq!(c.set_switch(1.0, true), Some(Clipboard::subscription(false)));
     }
 
     #[test]
@@ -210,8 +269,8 @@ mod tests {
     fn the_hosts_own_text_is_never_sent_back() {
         let mut c = on();
         c.on_local(1.0, Some("mine"));
-        let w = c.on_host_text(&Clipboard::text("theirs").unwrap());
-        assert_eq!(w.as_deref(), Some("theirs"));
+        let w = c.on_host_clip(&Clipboard::text("theirs").unwrap());
+        assert_eq!(w, Some(Clip::Text("theirs".into())));
         assert!(c.on_local(1.25, Some("theirs")).is_none(), "the write is found and not echoed");
         assert_eq!(c.on_local(1.5, Some("mine again")), Clipboard::text("mine again"));
     }
@@ -219,12 +278,12 @@ mod tests {
     #[test]
     fn host_text_is_held_to_the_rules() {
         let mut c = on();
-        assert!(c.on_host_text(&Clipboard::default()).is_none());
-        assert!(c.on_host_text(&Clipboard::stopping()).is_none());
+        assert!(c.on_host_clip(&Clipboard::default()).is_none());
+        assert!(c.on_host_clip(&Clipboard::stopping()).is_none());
         let big = Clipboard { text: Some("x".repeat(Clipboard::MAX_TEXT_BYTES + 1)), ..Default::default() };
-        assert!(c.on_host_text(&big).is_none());
+        assert!(c.on_host_clip(&big).is_none());
         c.set_switch(1.0, false);
-        assert!(c.on_host_text(&Clipboard::text("a").unwrap()).is_none(), "switch off: written nowhere");
+        assert!(c.on_host_clip(&Clipboard::text("a").unwrap()).is_none(), "switch off: written nowhere");
     }
 
     #[test]
@@ -260,5 +319,40 @@ mod tests {
         c.set_switch(2.0, true);
         assert!(c.on_local(2.1, Some("b")).is_none(), "copied while off: not sent");
         assert!(c.on_local(2.4, Some("c")).is_some());
+    }
+
+    fn png(n: u8) -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, n]
+    }
+
+    #[test]
+    fn images_only_with_the_switch_and_a_mac_that_takes_them() {
+        let image = |n| Some(Clip::Image(Arc::new(png(n))));
+        let mut c = ClipboardSync::new(true);
+        assert_eq!(c.set_images(0.0, true), None, "no Mac yet");
+        assert_eq!(c.on_host_list(0.0, Some(1)), Some(Clipboard::subscription(false)));
+        assert!(!c.offers_images() && c.image_cap().is_none());
+        let mut c = ClipboardSync::new(true);
+        c.on_host_list(0.0, Some(2));
+        c.on_local(1.0, Some("a"));
+        assert!(c.on_local_clip(2.0, image(1)).is_none(), "the switch is off");
+        assert_eq!(c.set_images(3.0, true), Some(Clipboard::subscription(true)));
+        assert!(c.set_images(3.1, true).is_none(), "once");
+        assert!(c.on_local_clip(4.0, image(1)).is_none(), "what was there is not sent");
+        let sent = c.on_local_clip(5.0, image(2)).unwrap();
+        assert_eq!(b64::std_decode(&sent.image.unwrap()), Some(png(2)));
+        // The Mac's goes on the clipboard here, and not back.
+        let theirs = Clipboard { image: Some(b64::std_encode(&png(3))), ..Default::default() };
+        assert_eq!(c.on_host_clip(&theirs), image(3));
+        assert!(c.on_local_clip(6.0, image(3)).is_none());
+        let junk = Clipboard { image: Some(b64::std_encode(b"MZ not an image")), ..Default::default() };
+        assert!(c.on_host_clip(&junk).is_none());
+        c.set_away(true);
+        assert_eq!(c.image_cap(), Some(Clipboard::AWAY_IMAGE_BYTES));
+        let mut big = png(4);
+        big.resize(Clipboard::AWAY_IMAGE_BYTES + 1, 0);
+        assert!(c.on_local_clip(7.0, Some(Clip::Image(Arc::new(big)))).is_none());
+        assert_eq!(c.set_images(8.0, false), Some(Clipboard::subscription(false)));
+        assert!(c.on_host_clip(&theirs).is_none());
     }
 }

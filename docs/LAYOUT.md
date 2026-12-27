@@ -2729,7 +2729,8 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   `docs/linux-client-plan.md`): `sill-proto` (wire), `sill-net` (pinned TLS, pairing), `sill-discovery`,
   `sill-media` (HEVC decode, VAAPI or software by stream size), `sill-input`, `sill-ui-state` (pure UI
   state), `sill-app` (winit, wgpu, egui), `sill-mockhost`. Dev shell: `nix-shell` in the folder; CI is
-  `.github/workflows/linux-client.yml` (ci.yml ignores the folder). No audio, no multi-window.
+  `.github/workflows/linux-client.yml` (ci.yml ignores the folder). Files, clipboard images,
+  controllers and recording since 2026-12-26 (docs/steps/2026-12-26-linux-client.md). No audio, no multi-window.
 - `Tests/checks/` — the pure checks, a folder each, which says what it checks and what it compiles in
   its own `README.md`: `main.swift`, `run.sh` (compiles the app's files it names with swiftc into
   `.build/checks/<name>/` and runs; `--mutants` runs `mutants.py`, passing only when every mutant is
